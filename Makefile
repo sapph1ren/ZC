@@ -1,7 +1,8 @@
+
 TARGET = Zipcord.exe
 CC = gcc
 
-CFLAGS = -std=c17 -O3 -g -Wall -s -flto=8 -fno-plt -ffunction-sections -fdata-sections -fno-ident -fstack-protector-strong -DSQLITE_THREADSAFE=0 -DSQLITE_DEFAULT_MEMSTATUS=0 -Wimplicit-function-declaration -Wincompatible-pointer-types -DNDEBUG -w -I. -I./wolfssl -DWOLFSSL_USER_SETTINGS -DCURL_STATICLIB
+CFLAGS = -std=c17 -O3 -g -Wall -flto=8 -fno-plt -ffunction-sections -fdata-sections -fno-ident -fstack-protector-strong -DSQLITE_THREADSAFE=0 -DSQLITE_DEFAULT_MEMSTATUS=0 -Wimplicit-function-declaration -Wincompatible-pointer-types -DNDEBUG -w -I. -I./wolfssl -DWOLFSSL_USER_SETTINGS -DCURL_STATICLIB
 
 
 SRC = main.c
@@ -13,7 +14,7 @@ OBJS = $(SRC:.c=.o)
 LIBS = -L./a -ldcig -lzipnet -largon2 -lwolfssl -lz -lopus -ld3d11 -ld3dcompiler -ldxgi -ldxguid -luser32 -lgdi32 -lshell32 -lwinhttp -lwininet -lsecur32 -liphlpapi -lwldap32 -lbcrypt -lws2_32 -ladvapi32 -lmsimg32 -lsetupapi -limm32 -lm -lssp -lcrypt32 -ldwmapi -lstdc++ -lshlwapi -lpthread -lm -lwinmm -lole32 -luuid
 
 
-LDFLAGS = -flto=8 -s -w -Wl,--gc-sections -Wl,--as-needed -static-libgcc -static-libstdc++ -mwindows
+LDFLAGS = -flto=8 -w -Wl,--gc-sections -Wl,--as-needed -static-libgcc -static-libstdc++ -mwindows
 
 
 all: $(TARGET)

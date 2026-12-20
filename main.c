@@ -17,8 +17,8 @@
 #include <wchar.h>
 #include <knownfolders.h>
 
-#define SystemFunction036 NTAPI SystemFunction036
-#define RtlGenRandom SystemFunction036
+// #define SystemFunction036 NTAPI SystemFunction036
+// #define RtlGenRandom SystemFunction036
 BOOLEAN WINAPI RtlGenRandom(PVOID RandomBuffer, ULONG RandomBufferLength);
 
 
@@ -58,6 +58,8 @@ typedef void* wolfSSL_custom_ext_parse_cb;
 #include "dcimgui/dcimgui_impl_dx11.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <math.h>
@@ -88,7 +90,9 @@ typedef void* wolfSSL_custom_ext_parse_cb;
 const char* BLOB_PATH = "C:\\Klei\\DoNotOpen";
 const wchar_t* WCHART_PATH = L"C:\\Klei\\DoNotOpen";
 
+#ifndef MAX_PATH
 #define MAX_PATH 1024
+#endif
 #define ITID ImTextureRef
 #define ImVec2(x, y) ((ImVec2){x, y})
 #define imu32(r, g, b, a) ((ImU32){r, g, b, a})
@@ -143,11 +147,11 @@ typedef struct {
 	uint32_t cid;        // айди чата
 	uint32_t uid;        // айди юзера
 	bool dost;           // доставлено ли сообщение
-	char time[16];       // время с датой
+	char time[32];       // время с датой (ISO timestamp помещается целиком)
 	union{               // тут может быть только одна из трех строк, шоб меньше памяти жрало
 		char* text;      // текст до 4кб 
 		struct{
-			ITID*img_ptr;// указатель на фото
+			ITID img_ptr;// указатель на фото
 			double w, h;
 		} image;
 	} ctnt;
@@ -157,7 +161,7 @@ typedef struct {
 typedef struct {
 	uint32_t cid;        // айди чата
 	char name[NICK_LEN]; // название чата
-	ITID* ava_ptr;       // указатель на аватарку чата
+	ITID ava_ptr;       // указатель на аватарку чата
 	uint32_t* usrs;      // айди юзеров, кроме своего vec_free()
 	uint32_t uc;         // колво юзеров
 	size_t ns;           // кол-во непрочитанных
@@ -173,7 +177,7 @@ typedef struct {
 	char name[NICK_LEN]; // имя юзера
 	uint32_t uid;        // айди юзера
 	bool ver;            // важный бумажный
-	ITID* ava_ptr;       //	указатель на аватарку
+	ITID ava_ptr;       //	указатель на аватарку
 	UT_hash_handle hh;   // для хэштаблицы
 	char obn[16];        // obn
 } user; 
@@ -183,9 +187,10 @@ typedef enum { SOCK_TEXT, SOCK_SYSTEM, SOCK_MEDIA, SOCK_AUDIO, SOCK_MAX } Socket
 typedef struct {
 	char name[NICK_LEN]; // имя
 	uint32_t uid;        // айди юзера
-	unsigned char* hash; // хэш пароля
+	unsigned char* hash; // хэш пароля / Argon2 encoded string
+    size_t hash_len;     // фактическая длина PASSW в БД
 	float r;             // углы
-	ITID* ava_ptr;       // указатель на аватарку
+	ITID  ava_ptr;       // указатель на аватарку
 	bool ver;            // важный бумажный
 	char obn[16];        // дата и время синхронизации с сервером
 	bool reg;            // в реге?
@@ -199,6 +204,21 @@ typedef struct {
 
 me gm = {0};
 
+static char* dup_cstr_n(const char* src, size_t len) {
+    if (!src) return NULL;
+    if (len == SIZE_MAX) return NULL;
+    char* dst = (char*)malloc(len + 1);
+    if (!dst) return NULL;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+    return dst;
+}
+
+static ID3D11ShaderResourceView* srv_from_tex(ImTextureRef tex) {
+    return (ID3D11ShaderResourceView*)(uintptr_t)tex._TexID;
+}
+
+
 void zcbeui_adduser(user* u, user* us){ // добавить юзера в хэштаблицу юзеров чата для быстрого поиска и использования аватарок
 	HASH_ADD(hh, us, uid, sizeof(size_t), u);
 }
@@ -210,8 +230,8 @@ user* zcbeui_finduser(user* u, user* us, size_t* uid){ // найти юзера 
 
 // надо сделать удаление юзеров из хэштаблицы
 
-unsigned char* V_gffp(){ // получить байты файла по пути (аналог V_liff он для файлов)
-	
+unsigned char* V_gffp(void) { /* TODO: implement file loading; no data is returned yet. */
+    return NULL;
 }
 
 char* str_replace(const char* orig, const char* rep, const char* with) {
@@ -384,58 +404,70 @@ wchar_t* V_cibp(const uint32_t a, bool user) {
     return bb;
 } // обязательно free()
 
-wchar_t* V_cmc(const uint32_t a, bool image){
-	// char* user_profile = getenv("USERPROFILE");
-	// printf(user_profile);
-	// char* b = malloc(strlen(user_profile)+16); // 1 - \0, 4 - uid/cid
-	// if (image){sprintf(b, "%s\\Downloads\\i%u", user_profile, a);}
-	// else {sprintf(b, "%s\\Downloads\\d%u", user_profile, a);}
-    // free(user_profile);
-	// wchar_t* bb = V_c2w(b);
-	// return bb;
-
-	HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (FAILED(hr)) return L"nah";
+wchar_t* V_cmc(const uint32_t a, bool image) {
+    HRESULT cohr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool must_uninitialize = SUCCEEDED(cohr); /* S_OK and S_FALSE both require CoUninitialize. */
+    if (FAILED(cohr) && cohr != RPC_E_CHANGED_MODE) return NULL;
 
     PWSTR path = NULL;
-    wchar_t* result = NULL;
-
-    hr = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, NULL, &path);
-    if (SUCCEEDED(hr)) {
-        // Выделяем буфер под: путь + '\\' + 'i'/'d' + 10 знаков uint32 + '\0'
-        size_t buf_size = wcslen(path) + 14; 
-        result = (wchar_t*)malloc(buf_size * sizeof(wchar_t));
-        
-        if (result) {
-            swprintf(result, buf_size, L"%s\\%c%u", path, image ? L'i' : L'd', a);
-        }
-        
-        // Освобождаем память Windows КЛЮЧЕВОЙ моментом ПОСЛЕ копирования данных
-        CoTaskMemFree(path); 
+    HRESULT hr = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, NULL, &path);
+    if (FAILED(hr) || !path) {
+        if (path) CoTaskMemFree(path);
+        if (must_uninitialize) CoUninitialize();
+        return NULL;
     }
 
-    CoUninitialize();
-	
-	wprintf(result);
-	return result;
-} // обязательно free()
+    size_t path_len = wcslen(path);
+    if (path_len > SIZE_MAX - 13) {
+        CoTaskMemFree(path);
+        if (must_uninitialize) CoUninitialize();
+        return NULL;
+    }
 
-unsigned char* V_i2b(void* texture_handle, int* out_width, int* out_height, size_t* out_size) { // изображение в сырые байты
-    if (!texture_handle) return NULL;
+    size_t capacity = path_len + 13; /* slash + prefix + up to 10 digits + NUL */
+    wchar_t* result = (wchar_t*)malloc(capacity * sizeof(wchar_t));
+    if (result) {
+        int written = swprintf(result, capacity, L"%ls\\%lc%u", path, image ? L'i' : L'd', a);
+        if (written < 0 || (size_t)written >= capacity) {
+            free(result);
+            result = NULL;
+        }
+    }
+
+    CoTaskMemFree(path);
+    if (must_uninitialize) CoUninitialize();
+    return result; /* caller owns the buffer and must free it */
+} // free()
+
+unsigned char* V_i2b(void* texture_handle, int* out_width, int* out_height, size_t* out_size) {
+    if (out_width) *out_width = 0;
+    if (out_height) *out_height = 0;
+    if (out_size) *out_size = 0;
+    if (!texture_handle || !out_width || !out_height || !out_size ||
+        !g_pd3dDevice || !g_pd3dDeviceContext) return NULL;
 
     ID3D11ShaderResourceView* srv = (ID3D11ShaderResourceView*)texture_handle;
-    
-    ID3D11Resource* res = NULL;
-    ID3D11ShaderResourceView_GetResource(srv, &res);
-    
+    ID3D11Resource* resource = NULL;
+    ID3D11ShaderResourceView_GetResource(srv, &resource); /* COM method returns void. */
+    if (!resource) return NULL;
+
     ID3D11Texture2D* texture = NULL;
-    ID3D11Resource_QueryInterface(res, &IID_ID3D11Texture2D, (void**)&texture);
-    ID3D11Resource_Release(res);
+    HRESULT hr = ID3D11Resource_QueryInterface(resource, &IID_ID3D11Texture2D, (void**)&texture);
+    ID3D11Resource_Release(resource);
+    if (FAILED(hr) || !texture) return NULL;
 
     D3D11_TEXTURE2D_DESC desc;
     ID3D11Texture2D_GetDesc(texture, &desc);
-    *out_width = desc.Width;
-    *out_height = desc.Height;
+    if (desc.Width == 0 || desc.Height == 0 ||
+        desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc.SampleDesc.Count != 1 ||
+        (size_t)desc.Width > SIZE_MAX / 4u ||
+        (size_t)desc.Height > SIZE_MAX / ((size_t)desc.Width * 4u)) {
+        ID3D11Texture2D_Release(texture);
+        return NULL;
+    }
+
+    size_t row_bytes = (size_t)desc.Width * 4u;
+    size_t total_bytes = row_bytes * (size_t)desc.Height;
 
     D3D11_TEXTURE2D_DESC staging_desc = desc;
     staging_desc.Usage = D3D11_USAGE_STAGING;
@@ -443,152 +475,150 @@ unsigned char* V_i2b(void* texture_handle, int* out_width, int* out_height, size
     staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     staging_desc.MiscFlags = 0;
 
-    ID3D11Texture2D* staging_tex = NULL;
-    ID3D11Device_CreateTexture2D(g_pd3dDevice, &staging_desc, NULL, &staging_tex); 
-    ID3D11DeviceContext_CopyResource(g_pd3dDeviceContext, (ID3D11Resource*)staging_tex, (ID3D11Resource*)texture);
-
-    D3D11_MAPPED_SUBRESOURCE mapped;
-    HRESULT hr = ID3D11DeviceContext_Map(g_pd3dDeviceContext, (ID3D11Resource*)staging_tex, 0, D3D11_MAP_READ, 0, &mapped);
-    
-    unsigned char* clean_pixels = NULL;
-	size_t total_clean_size;
-    if (SUCCEEDED(hr)) {
-        int bytes_per_pixel = 4; 
-        size_t clean_row_pitch = desc.Width * bytes_per_pixel;
-        total_clean_size = clean_row_pitch * desc.Height;
-
-        clean_pixels = (unsigned char*)malloc(total_clean_size);
-
-        if (clean_pixels) {
-            unsigned char* src = (unsigned char*)mapped.pData;
-            unsigned char* dst = clean_pixels;
-
-            for (UINT y = 0; y < desc.Height; y++) {
-                memcpy(dst, src, clean_row_pitch);
-                src += mapped.RowPitch; 
-                dst += clean_row_pitch; 
-            }
-        }
-        ID3D11DeviceContext_Unmap(g_pd3dDeviceContext, (ID3D11Resource*)staging_tex, 0);
+    ID3D11Texture2D* staging = NULL;
+    hr = ID3D11Device_CreateTexture2D(g_pd3dDevice, &staging_desc, NULL, &staging);
+    if (FAILED(hr) || !staging) {
+        ID3D11Texture2D_Release(texture);
+        return NULL;
     }
 
+    ID3D11DeviceContext_CopyResource(g_pd3dDeviceContext,
+        (ID3D11Resource*)staging, (ID3D11Resource*)texture);
 
-    ID3D11Texture2D_Release(staging_tex);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    hr = ID3D11DeviceContext_Map(g_pd3dDeviceContext, (ID3D11Resource*)staging,
+        0, D3D11_MAP_READ, 0, &mapped);
+
+    unsigned char* pixels = NULL;
+    if (SUCCEEDED(hr)) {
+        pixels = (unsigned char*)malloc(total_bytes);
+        if (pixels) {
+            const unsigned char* src = (const unsigned char*)mapped.pData;
+            for (UINT y = 0; y < desc.Height; ++y) {
+                memcpy(pixels + (size_t)y * row_bytes,
+                       src + (size_t)y * mapped.RowPitch, row_bytes);
+            }
+            *out_width = (int)desc.Width;
+            *out_height = (int)desc.Height;
+            *out_size = total_bytes;
+        }
+        ID3D11DeviceContext_Unmap(g_pd3dDeviceContext, (ID3D11Resource*)staging, 0);
+    }
+
+    ID3D11Texture2D_Release(staging);
     ID3D11Texture2D_Release(texture);
-	*out_size = total_clean_size;
-    return clean_pixels; 
+    return pixels;
 }
 
 // надо на wchar_t  переверсти + stbi_load_from_file сделать, чтобы киррилицу воспринимал
-bool V_liff(const wchar_t* filename, ID3D11ShaderResourceView** out_srv, int* out_width, int* out_height) {
+bool V_liff(const wchar_t* filename, ID3D11ShaderResourceView** out_srv,
+            int* out_width, int* out_height) {
+    if (out_srv) *out_srv = NULL;
+    if (out_width) *out_width = 0;
+    if (out_height) *out_height = 0;
+    if (!filename || !out_srv || !out_width || !out_height || !g_pd3dDevice) return false;
+
+    FILE* file = _wfopen(filename, L"rb");
+    if (!file) return false;
+
     int image_width = 0, image_height = 0;
-    
-    // 1. Открываем файл с поддержкой Unicode
-    FILE* f = _wfopen(filename, L"rb");
-    if (!f) {
-        return false;
-    }
-	
-
-    // 2. Загружаем данные. Функция stbi_load_from_file сама закроет файл 'f'!
-    unsigned char* image_data = stbi_load_from_file(f, &image_width, &image_height, NULL, 4);
-    if (!image_data) {
-        // Файл уже закрыт внутри stbi_load_from_file, fclose(f) вызывать НЕЛЬЗЯ
+    unsigned char* image_data = stbi_load_from_file(file, &image_width, &image_height, NULL, 4);
+    fclose(file); /* stbi_load_from_file does not close the FILE* supplied by caller. */
+    if (!image_data || image_width <= 0 || image_height <= 0 ||
+        image_width > (int)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        image_height > (int)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        image_width > INT_MAX / 4) {
+        if (image_data) stbi_image_free(image_data);
         return false;
     }
 
-    // 3. Настройка описания текстуры Direct3D11
-    D3D11_TEXTURE2D_DESC desc = {
-        .Width = image_width,
-        .Height = image_height,
-        .MipLevels = 1,
-        .ArraySize = 1,
-        .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
-        .SampleDesc.Count = 1,
-        .Usage = D3D11_USAGE_DEFAULT,
-        .BindFlags = D3D11_BIND_SHADER_RESOURCE
-    };
+    D3D11_TEXTURE2D_DESC desc = {0};
+    desc.Width = (UINT)image_width;
+    desc.Height = (UINT)image_height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-    D3D11_SUBRESOURCE_DATA subResource = {
-        .pSysMem = image_data,
-        .SysMemPitch = image_width * 4
-    };
+    D3D11_SUBRESOURCE_DATA data = {0};
+    data.pSysMem = image_data;
+    data.SysMemPitch = (UINT)(image_width * 4);
 
-    // 4. Создание текстуры
-    ID3D11Texture2D* pTexture = NULL;
-    HRESULT hr = g_pd3dDevice->lpVtbl->CreateTexture2D(g_pd3dDevice, &desc, &subResource, &pTexture);
-    
-    // Данные больше не нужны, освобождаем память
+    ID3D11Texture2D* texture = NULL;
+    HRESULT hr = ID3D11Device_CreateTexture2D(g_pd3dDevice, &desc, &data, &texture);
     stbi_image_free(image_data);
+    if (FAILED(hr) || !texture) return false;
 
-    if (FAILED(hr) || !pTexture) {
-        return false;
-    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {0};
+    srv_desc.Format = desc.Format;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MipLevels = 1;
 
-    // 5. Создание Shader Resource View (SRV)
-    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
-        .Format = desc.Format,
-        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-        .Texture2D.MipLevels = desc.MipLevels
-    };
-
-    hr = g_pd3dDevice->lpVtbl->CreateShaderResourceView(g_pd3dDevice, (ID3D11Resource*)pTexture, &srvDesc, out_srv);
-    
-    // Освобождаем локальную ссылку на текстуру
-    pTexture->lpVtbl->Release(pTexture);
-
+    hr = ID3D11Device_CreateShaderResourceView(g_pd3dDevice,
+        (ID3D11Resource*)texture, &srv_desc, out_srv);
+    ID3D11Texture2D_Release(texture);
     if (FAILED(hr)) {
+        *out_srv = NULL;
         return false;
     }
 
-    // 6. Возвращаем размеры
     *out_width = image_width;
     *out_height = image_height;
-    
     return true;
 }
 
-bool V_lifm(const unsigned char* data, size_t len, ID3D11ShaderResourceView** out_srv, int* out_width, int* out_height) {
-
-    if (!data || len == 0) return false;
+bool V_lifm(const unsigned char* data, size_t len, ID3D11ShaderResourceView** out_srv,
+            int* out_width, int* out_height) {
+    if (out_srv) *out_srv = NULL;
+    if (out_width) *out_width = 0;
+    if (out_height) *out_height = 0;
+    if (!data || len == 0 || len > INT_MAX || !out_srv || !out_width ||
+        !out_height || !g_pd3dDevice) return false;
 
     int image_width = 0, image_height = 0;
-    int image_channels = 0;
-    
-    unsigned char* image_data = stbi_load_from_memory(data, (int)len, &image_width, &image_height, &image_channels, 4);
-    if (!image_data) return false;
+    unsigned char* image_data = stbi_load_from_memory(data, (int)len,
+        &image_width, &image_height, NULL, 4);
+    if (!image_data || image_width <= 0 || image_height <= 0 ||
+        image_width > (int)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        image_height > (int)D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        image_width > INT_MAX / 4) {
+        if (image_data) stbi_image_free(image_data);
+        return false;
+    }
 
-    D3D11_TEXTURE2D_DESC desc = {
-        .Width = image_width,
-        .Height = image_height,
-        .MipLevels = 1,
-        .ArraySize = 1,
-        .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
-        .SampleDesc.Count = 1,
-        .Usage = D3D11_USAGE_DEFAULT,
-        .BindFlags = D3D11_BIND_SHADER_RESOURCE
-    };
+    D3D11_TEXTURE2D_DESC desc = {0};
+    desc.Width = (UINT)image_width;
+    desc.Height = (UINT)image_height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-    D3D11_SUBRESOURCE_DATA subResource = {
-        .pSysMem = image_data,
-        .SysMemPitch = image_width * 4
-    };
+    D3D11_SUBRESOURCE_DATA data_desc = {0};
+    data_desc.pSysMem = image_data;
+    data_desc.SysMemPitch = (UINT)(image_width * 4);
 
-    ID3D11Texture2D* pTexture = NULL;
-    g_pd3dDevice->lpVtbl->CreateTexture2D(g_pd3dDevice, &desc, &subResource, &pTexture);
+    ID3D11Texture2D* texture = NULL;
+    HRESULT hr = ID3D11Device_CreateTexture2D(g_pd3dDevice, &desc, &data_desc, &texture);
     stbi_image_free(image_data);
+    if (FAILED(hr) || !texture) return false;
 
-    if (!pTexture) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {0};
+    srv_desc.Format = desc.Format;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MipLevels = 1;
 
-    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
-        .Format = desc.Format,
-        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-        .Texture2D.MipLevels = desc.MipLevels
-    };
-    HRESULT hr = g_pd3dDevice->lpVtbl->CreateShaderResourceView(g_pd3dDevice, (ID3D11Resource*)pTexture, &srvDesc, out_srv);
-    pTexture->lpVtbl->Release(pTexture); 
-
-    if (FAILED(hr)) return false;
+    hr = ID3D11Device_CreateShaderResourceView(g_pd3dDevice,
+        (ID3D11Resource*)texture, &srv_desc, out_srv);
+    ID3D11Texture2D_Release(texture);
+    if (FAILED(hr)) {
+        *out_srv = NULL;
+        return false;
+    }
 
     *out_width = image_width;
     *out_height = image_height;
@@ -696,56 +726,67 @@ unsigned char* V_b64d(const char* b64_str, size_t* out_bytes_len) {
     return raw_bytes;
 } // free()
 
-unsigned char* V_cu2c(chat* c) { // сохранить пользователей чата в бд
-    size_t size = vec_size(c->usrs);
-    if (!c || !c->usrs || size == 0) {
-        unsigned char* empty = malloc(1);
-        if (empty) empty[0] = '\0';
-        return empty;
-    }
+unsigned char* V_cu2c(chat* c) {
+    if (!c) return NULL;
+    size_t count = c->usrs ? vec_size(c->usrs) : 0;
+    if (count > (SIZE_MAX - 1) / 11) return NULL;
 
-  
-    size_t capacity = size * 12; 
-    unsigned char* result = malloc(capacity);
+    size_t capacity = count * 11 + 1; /* 10 decimal digits + optional '=' + NUL */
+    unsigned char* result = (unsigned char*)malloc(capacity);
     if (!result) return NULL;
 
-    result[0] = '\0'; 
-    size_t current_len = 0;
-
-    for (size_t i = 0; i < size; i++) {
-        unsigned char temp[6];
-        int written = snprintf(temp, sizeof(temp), (i == 0) ? "%u" : "=%u", c->usrs[i]);
-        memcpy(result + current_len, temp, written);
-        current_len += written;
+    size_t used = 0;
+    result[0] = '\0';
+    for (size_t i = 0; i < count; ++i) {
+        int written = snprintf((char*)result + used, capacity - used,
+            i == 0 ? "%u" : "=%u", (unsigned)c->usrs[i]);
+        if (written < 0 || (size_t)written >= capacity - used) {
+            free(result);
+            return NULL;
+        }
+        used += (size_t)written;
     }
-
-    result[current_len] = '\0';
     return result;
 } // free()
 
-uint32_t* V_luim(char* in, size_t* c){
+uint32_t* V_luim(const char* in, size_t* count_out) {
+    if (count_out) *count_out = 0;
+    if (!in || !count_out || !*in) return NULL;
+
     size_t count = 1;
-    for (const char *p = in; *p != '\0'; p++) {if (*p == '=') { count++; }}
+    for (const char* p = in; *p; ++p) {
+        if (*p == '=') {
+            if (count == SIZE_MAX) return NULL;
+            ++count;
+        }
+    }
+    if (count > SIZE_MAX / sizeof(uint32_t)) return NULL;
 
-    uint32_t *arr = (uint32_t*)malloc(count * sizeof(uint32_t));
-    if (!arr) return NULL;
+    uint32_t* values = (uint32_t*)malloc(count * sizeof(uint32_t));
+    if (!values) return NULL;
 
-    size_t idx = 0;
-    char *endptr;
-    const char *p = in;
-
-    while (idx < count) {
-        arr[idx] = (uint32_t)strtoul(p, &endptr, 10);
-        idx++;
-        if (*endptr == '=') {
-            p = endptr + 1; 
-        } else {
-            break;
+    const char* p = in;
+    for (size_t i = 0; i < count; ++i) {
+        if (*p < '0' || *p > '9') { free(values); return NULL; }
+        char* end = NULL;
+        unsigned long long value = strtoull(p, &end, 10);
+        if (end == p || value > UINT32_MAX || (*end != '=' && *end != '\0')) {
+            free(values);
+            return NULL;
+        }
+        values[i] = (uint32_t)value;
+        if (i + 1 < count) {
+            if (*end != '=') { free(values); return NULL; }
+            p = end + 1;
+            if (!*p) { free(values); return NULL; }
+        } else if (*end != '\0') {
+            free(values);
+            return NULL;
         }
     }
 
-    *c = idx; 
-    return arr;
+    *count_out = count;
+    return values;
 } // free()
 
 // size_t Inet::curl_write_cb(void* contents, size_t size, size_t nmemb, std::string* out) {
@@ -893,10 +934,17 @@ int BD_init(sqlite3* db) {
     sqlite3_exec(db, "PRAGMA synchronous = 1;", NULL, NULL, NULL); 
     sqlite3_exec(db, "PRAGMA temp_store = MEMORY;", NULL, NULL, NULL);
     sqlite3_exec(db, "PRAGMA foreign_keys = ON;", NULL, NULL, NULL);
+    sqlite3_busy_timeout(db, 3000);
 
-    sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS ME(NAME TEXT DEFAULT 'zc user', PASSW BLOB, UID INTEGER DEFAULT 0, VER BOOLEAN, OBN TEXT, AVA BLOB);", NULL, NULL, NULL);
+    sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS ME(NAME TEXT DEFAULT 'zc user', PASSW BLOB, UID INTEGER DEFAULT 0, VER BOOLEAN, OBN TEXT, AVA BLOB, BDU_UUID TEXT);", NULL, NULL, NULL);
+    /* Migrate an older local DB. Duplicate-column error is harmless for an already migrated DB. */
+    sqlite3_exec(db, "ALTER TABLE ME ADD COLUMN BDU_UUID TEXT;", NULL, NULL, NULL);
     sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS USERS(NAME TEXT, UID INTEGER, VER BOOLEAN, AVA_PATH TEXT, OBN TEXT);", NULL, NULL, NULL);
     sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS CHATS(NAME TEXT, CID INTEGER, MMBRS TEXT, LID INTEGER, AVA_PATH TEXT, OBN TEXT, LS BOOLEAN);", NULL, NULL, NULL);
+    sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_users_uid ON USERS(UID);", NULL, NULL, NULL);
+    sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_users_name ON USERS(NAME);", NULL, NULL, NULL);
+    sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_chats_cid ON CHATS(CID);", NULL, NULL, NULL);
+    sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_chats_name ON CHATS(NAME);", NULL, NULL, NULL);
 
 	sqlite3_exec(db, "INSERT INTO ME (NAME, UID, VER) SELECT 'zc user', 0, 0 WHERE NOT EXISTS (SELECT 1 FROM ME);", NULL, NULL, NULL);
 
@@ -914,7 +962,7 @@ int BD_init(sqlite3* db) {
     sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_msgs_cid_mid ON MSGS(CID, MID);", NULL, NULL, NULL);
 
     // === СОХРАНЕНИЕ ===
-    rc = sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO ME (NAME, PASSW, UID, VER, OBN, AVA) VALUES (?, ?, ?, ?, ?, ?);", -1, &stmts.save_me, NULL);
+    rc = sqlite3_prepare_v2(db, "UPDATE ME SET NAME=?, PASSW=?, UID=?, VER=?, OBN=?, AVA=?, BDU_UUID=? WHERE rowid=(SELECT rowid FROM ME LIMIT 1);", -1, &stmts.save_me, NULL);
     if (rc != SQLITE_OK) return rc;
 
     rc = sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO USERS (NAME, UID, VER, OBN) VALUES (?, ?, ?, ?);", -1, &stmts.save_user, NULL);
@@ -927,7 +975,7 @@ int BD_init(sqlite3* db) {
     if (rc != SQLITE_OK) return rc;
 
     // === ИЗВЛЕЧЕНИЕ ===
-    rc = sqlite3_prepare_v2(db, "SELECT NAME, PASSW, UID, VER, OBN, AVA FROM ME LIMIT 1;", -1, &stmts.get_me, NULL);
+    rc = sqlite3_prepare_v2(db, "SELECT NAME, PASSW, UID, VER, OBN, AVA, BDU_UUID FROM ME LIMIT 1;", -1, &stmts.get_me, NULL);
     if (rc != SQLITE_OK) return rc;
 
     rc = sqlite3_prepare_v2(db, "SELECT NAME, VER, OBN FROM USERS WHERE UID = ?;", -1, &stmts.get_user_by_uid, NULL);
@@ -971,31 +1019,44 @@ void BD_off() {
     if (stmts.get_chat_by_name) sqlite3_finalize(stmts.get_chat_by_name);
     if (stmts.get_msgs_by_cid) sqlite3_finalize(stmts.get_msgs_by_cid);
 
+    if (stmts.delete_msg_by_mid) sqlite3_finalize(stmts.delete_msg_by_mid);
     if (stmts.delete_msgs_by_cid) sqlite3_finalize(stmts.delete_msgs_by_cid);
-    if (stmts.delete_user_by_uid) sqlite3_finalize(stmts.delete_user_by_uid);  
+    if (stmts.delete_user_by_uid) sqlite3_finalize(stmts.delete_user_by_uid);
+    memset(&stmts, 0, sizeof(stmts));
 }
 
 void build_full_path(char* out_buf, size_t buf_size, const char* base_dir, const char* relative_path) {
     snprintf(out_buf, buf_size, "%s/%s", base_dir, relative_path);
 }
 
-int bd_save_me(const me* m){
-    int w, h;
-    size_t a;
-    unsigned char* b = V_i2b(m->ava_ptr, &w, &h, &a);
+int bd_save_me(const me* m) {
+    if (!m || !stmts.save_me) return -1;
+
+    int width = 0, height = 0;
+    size_t image_size = 0;
+    ID3D11ShaderResourceView* avatar_srv = srv_from_tex(m->ava_ptr);
+    unsigned char* avatar_bytes = avatar_srv
+        ? V_i2b(avatar_srv, &width, &height, &image_size) : NULL;
+
+    if (m->hash_len > INT_MAX || image_size > INT_MAX) {
+        free(avatar_bytes);
+        return -1;
+    }
+
     sqlite3_bind_text(stmts.save_me, 1, m->name, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_blob(stmts.save_me, 2, m->hash, 64, SQLITE_TRANSIENT); // Предполагается что хэш 64 байта
-    sqlite3_bind_int(stmts.save_me, 3, m->uid);
+    sqlite3_bind_blob(stmts.save_me, 2, m->hash, (int)m->hash_len, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmts.save_me, 3, (sqlite3_int64)m->uid);
     sqlite3_bind_int(stmts.save_me, 4, m->ver ? 1 : 0);
-    sqlite3_bind_text(stmts.save_me, 5, m->obn, -1, SQLITE_TRANSIENT); 
-    sqlite3_bind_blob(stmts.save_me, 6, b, a, SQLITE_TRANSIENT);
-    
+    sqlite3_bind_text(stmts.save_me, 5, m->obn, -1, SQLITE_TRANSIENT);
+    if (avatar_bytes) sqlite3_bind_blob(stmts.save_me, 6, avatar_bytes, (int)image_size, SQLITE_TRANSIENT);
+    else sqlite3_bind_null(stmts.save_me, 6);
+    sqlite3_bind_text(stmts.save_me, 7, m->bdu_uuid, -1, SQLITE_TRANSIENT);
+
     int rc = sqlite3_step(stmts.save_me);
-    sqlite3_reset(stmts.save_me); // Не забываем сбрасывать состояние!
+    sqlite3_reset(stmts.save_me);
     sqlite3_clear_bindings(stmts.save_me);
-    if (b) free(b);
-    
-    return (rc == SQLITE_DONE) ? 0 : -1;
+    free(avatar_bytes);
+    return rc == SQLITE_DONE ? 0 : -1;
 }
 
 int bd_save_user(const user* u){
@@ -1010,102 +1071,109 @@ int bd_save_user(const user* u){
     return (rc == SQLITE_DONE) ? 0 : -1;
 }
 
-int bd_save_msg(const msg* m){
-    sqlite3_bind_int(stmts.save_msg, 1, m->mid);
-    sqlite3_bind_int(stmts.save_msg, 2, m->uid);
-    sqlite3_bind_int(stmts.save_msg, 3, m->cid);
-    wchar_t* a = NULL;
-    
+int bd_save_msg(const msg* m) {
+    if (!m || !stmts.save_msg) return -1;
+    sqlite3_bind_int64(stmts.save_msg, 1, (sqlite3_int64)m->mid);
+    sqlite3_bind_int64(stmts.save_msg, 2, (sqlite3_int64)m->uid);
+    sqlite3_bind_int64(stmts.save_msg, 3, (sqlite3_int64)m->cid);
+
+    wchar_t* media_path = NULL;
     if (m->type == MT_TEXT) {
-        sqlite3_bind_text(stmts.save_msg, 4, m->ctnt.text, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmts.save_msg, 4, m->ctnt.text ? m->ctnt.text : "", -1, SQLITE_TRANSIENT);
     } else {
-        a = V_cmc(m->mid, (m->type == MT_PHOTO) ? true : false);
-        sqlite3_bind_text16(stmts.save_msg, 4, a, -1, SQLITE_TRANSIENT);
+        media_path = V_cmc(m->mid, m->type == MT_PHOTO);
+        if (!media_path) {
+            sqlite3_reset(stmts.save_msg);
+            sqlite3_clear_bindings(stmts.save_msg);
+            return -1;
+        }
+        sqlite3_bind_text16(stmts.save_msg, 4, media_path, -1, SQLITE_TRANSIENT);
     }
 
-    sqlite3_bind_int(stmts.save_msg, 5, m->type);
-    sqlite3_bind_text(stmts.save_msg, 6, (const char*)m->time, -1, SQLITE_TRANSIENT);
-    
+    sqlite3_bind_int(stmts.save_msg, 5, (int)m->type);
+    sqlite3_bind_text(stmts.save_msg, 6, m->time, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(stmts.save_msg);
     sqlite3_reset(stmts.save_msg);
     sqlite3_clear_bindings(stmts.save_msg);
-    if (a) free(a);
-    
-    return (rc == SQLITE_DONE) ? 0 : -1;
+    free(media_path);
+    return rc == SQLITE_DONE ? 0 : -1;
 }
 
 int bd_save_chat(const chat* c) {
+    if (!c || !stmts.save_chat) return -1;
+    char* members = (char*)V_cu2c((chat*)c);
+    if (!members) return -1;
+
     sqlite3_bind_text(stmts.save_chat, 1, c->name, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmts.save_chat, 2, c->cid);
-    char* a = V_cu2c(c);
-    sqlite3_bind_text(stmts.save_chat, 3, a, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmts.save_chat, 4, c->lmid);
+    sqlite3_bind_int64(stmts.save_chat, 2, (sqlite3_int64)c->cid);
+    sqlite3_bind_text(stmts.save_chat, 3, members, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmts.save_chat, 4, (sqlite3_int64)c->lmid);
     sqlite3_bind_text(stmts.save_chat, 5, c->obn, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmts.save_chat, 6, (c->ls ? 1 : 0));
-    
+    sqlite3_bind_int(stmts.save_chat, 6, c->ls ? 1 : 0);
+
     int rc = sqlite3_step(stmts.save_chat);
     sqlite3_reset(stmts.save_chat);
     sqlite3_clear_bindings(stmts.save_chat);
-    if (a) free(a);
-    
-    return (rc == SQLITE_DONE) ? 0 : -1;
+    free(members);
+    return rc == SQLITE_DONE ? 0 : -1;
 }
 
-me bd_get_me(me* mm) {
-    me m = {0};
+me bd_get_me(me* out_me) {
+    me result = {0};
+    if (!stmts.get_me) {
+        if (out_me) *out_me = result;
+        return result;
+    }
 
     if (sqlite3_step(stmts.get_me) != SQLITE_ROW) {
         sqlite3_reset(stmts.get_me);
-        if (mm) *mm = m; 
-        return gm; 
+        sqlite3_clear_bindings(stmts.get_me);
+        if (out_me) *out_me = result;
+        return result;
     }
 
-    // 0: NAME
-    const char* name_txt = (const char*)sqlite3_column_text(stmts.get_me, 0);
-    if (name_txt) {
-        strncpy(m.name, name_txt, NICK_LEN - 1);
-    }
-    m.name[NICK_LEN - 1] = '\0'; 
+    const char* name = (const char*)sqlite3_column_text(stmts.get_me, 0);
+    if (name) strncpy(result.name, name, NICK_LEN - 1);
+    result.name[NICK_LEN - 1] = '\0';
 
-    // 1: PASSW (HASH) — выделяем собственную память, чтобы указатель не валился после sqlite3_reset
-    const void* hash_blob = sqlite3_column_blob(stmts.get_me, 1);
+    const void* hash = sqlite3_column_blob(stmts.get_me, 1);
     int hash_bytes = sqlite3_column_bytes(stmts.get_me, 1);
-    if (hash_blob && hash_bytes > 0) {
-        m.hash = (unsigned char*)malloc(hash_bytes);
-        if (m.hash) {
-            memcpy(m.hash, hash_blob, hash_bytes);
+    if (hash && hash_bytes > 0) {
+        result.hash = (unsigned char*)malloc((size_t)hash_bytes);
+        if (result.hash) {
+            memcpy(result.hash, hash, (size_t)hash_bytes);
+            result.hash_len = (size_t)hash_bytes;
         }
-    } else {
-        m.hash = NULL;
     }
 
-    // 2: UID & 3: VER
-    m.uid = sqlite3_column_int(stmts.get_me, 2);
-    m.ver = (sqlite3_column_int(stmts.get_me, 3) == 1);
+    result.uid = (uint32_t)sqlite3_column_int64(stmts.get_me, 2);
+    result.ver = sqlite3_column_int(stmts.get_me, 3) != 0;
 
-    // 4: OBN
-    const char* obn_txt = (const char*)sqlite3_column_text(stmts.get_me, 4);
-    if (obn_txt) {
-        strncpy(m.obn, obn_txt, 15);
+    const char* obn = (const char*)sqlite3_column_text(stmts.get_me, 4);
+    if (obn) strncpy(result.obn, obn, sizeof(result.obn) - 1);
+    result.obn[sizeof(result.obn) - 1] = '\0';
+
+    const void* avatar_blob = sqlite3_column_blob(stmts.get_me, 5);
+    int avatar_bytes = sqlite3_column_bytes(stmts.get_me, 5);
+    if (avatar_blob && avatar_bytes > 0) {
+        ID3D11ShaderResourceView* srv = NULL;
+        if (V_lifm((const unsigned char*)avatar_blob, (size_t)avatar_bytes,
+                   &srv, &result.w, &result.h)) {
+            result.ava_ptr = IT(srv);
+        }
     }
-    m.obn[15] = '\0'; 
 
-    // 5: AVA
-    const void* ava_blob = sqlite3_column_blob(stmts.get_me, 5);
-    int ava_bytes = sqlite3_column_bytes(stmts.get_me, 5);
-    if (ava_blob && ava_bytes > 0) {
-        V_lifm((unsigned char*)ava_blob, ava_bytes, (ID3D11ShaderResourceView**)&m.ava_ptr, &m.w, &m.h);
-    }
-
-    if (mm) *mm = m; 
+    const char* uuid = (const char*)sqlite3_column_text(stmts.get_me, 6);
+    if (uuid) result.bdu_uuid = dup_cstr_n(uuid, strlen(uuid));
 
     sqlite3_reset(stmts.get_me);
     sqlite3_clear_bindings(stmts.get_me);
-    return m;
+    if (out_me) *out_me = result;
+    return result;
 }
 
 user bd_get_user_uid(uint32_t uid, user* uu){
-    user u = {};
+    user u = {0};
     memset(&u, 0, sizeof(user));
     sqlite3_bind_int(stmts.get_user_by_uid, 1, uid);
         
@@ -1131,7 +1199,8 @@ user bd_get_user_uid(uint32_t uid, user* uu){
     int w = 0, h = 0;
     wchar_t* a = V_cibp(uid, true);
     if (a) {
-        V_liff(a, (ID3D11ShaderResourceView**)&u.ava_ptr, &w, &h);
+        ID3D11ShaderResourceView* srv = NULL;
+        if (V_liff(a, &srv, &w, &h)) u.ava_ptr = IT(srv);
         free(a);
     }
 
@@ -1144,7 +1213,7 @@ user bd_get_user_uid(uint32_t uid, user* uu){
 
 
 user bd_get_user_name(char* name, user* uu){
-    user u = {};
+    user u = {0};
     memset(&u, 0, sizeof(user));
     
     if (!name) return u; // Защита от передачи NULL-имени
@@ -1172,7 +1241,8 @@ user bd_get_user_name(char* name, user* uu){
     int w = 0, h = 0;
     wchar_t* a = V_cibp(u.uid, true);
     if (a) {
-        V_liff(a, (ID3D11ShaderResourceView **)&u.ava_ptr, &w, &h);
+        ID3D11ShaderResourceView* srv = NULL;
+        if (V_liff(a, &srv, &w, &h)) u.ava_ptr = IT(srv);
         free(a);
     }
 
@@ -1184,7 +1254,7 @@ user bd_get_user_name(char* name, user* uu){
 }
 
 chat bd_get_chat_cid(uint32_t cid, chat* cc){
-    chat c = {};
+    chat c = {0};
     memset(&c, 0, sizeof(chat));
 
     // ИСПРАВЛЕНО: Был ошибочно указан stmts.get_msgs_by_cid вместо get_chat_by_cid
@@ -1219,8 +1289,9 @@ chat bd_get_chat_cid(uint32_t cid, chat* cc){
     wchar_t* a = V_cibp(c.cid, c.ls);
     if (a) {
         int w = 0, h = 0;
-        V_liff(a, (ID3D11ShaderResourceView**)&c.ava_ptr, &w, &h);
-        free(a); // Предполагаю, что V_cibp выделяет память, которую надо чистить
+        ID3D11ShaderResourceView* srv = NULL;
+        if (V_liff(a, &srv, &w, &h)) c.ava_ptr = IT(srv);
+        free(a);
     }
     
     sqlite3_reset(stmts.get_chat_by_cid);
@@ -1231,7 +1302,7 @@ chat bd_get_chat_cid(uint32_t cid, chat* cc){
 }
 
 chat bd_get_chat_name(char* name, chat* cc){
-    chat c = {};
+    chat c = {0};
     memset(&c, 0, sizeof(chat));
     
     if (!name) return c;
@@ -1267,7 +1338,8 @@ chat bd_get_chat_name(char* name, chat* cc){
     wchar_t* a = V_cibp(c.cid, c.ls);
     if (a) {
         int w = 0, h = 0;
-        V_liff(a, (ID3D11ShaderResourceView**)&c.ava_ptr, &w, &h);
+        ID3D11ShaderResourceView* srv = NULL;
+        if (V_liff(a, &srv, &w, &h)) c.ava_ptr = IT(srv);
         free(a);
     }
     
@@ -1278,83 +1350,99 @@ chat bd_get_chat_name(char* name, chat* cc){
     return c;
 }
 
-int bd_get_msgs(sqlite3_stmt* stmt, uint16_t cid, msg* out_array, size_t max_count, size_t* out_count, const char* base_blob_dir) {
-    if (!stmt || !out_array || !out_count) return -1;
-    
-    sqlite3_bind_int(stmt, 1, cid);
+int bd_get_msgs(sqlite3_stmt* stmt, uint32_t cid, msg* out_array,
+                size_t max_count, size_t* out_count, const char* base_blob_dir) {
+    (void)base_blob_dir; /* media files currently use V_cmc() naming */
+    if (out_count) *out_count = 0;
+    if (!stmt || !out_array || !out_count || max_count == 0) return -1;
 
+    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)cid);
     size_t count = 0;
-    while (sqlite3_step(stmt) == SQLITE_ROW && count < max_count) {
-        msg* m = &out_array[count];
-        memset(m, 0, sizeof(msg)); // Полная очистка перед заполнением
+    int step_rc = SQLITE_DONE;
 
-        m->mid  = (uint32_t)sqlite3_column_int(stmt, 0);
-        m->uid  = (uint16_t)sqlite3_column_int(stmt, 1);
-        m->cid  = cid;
-        m->dost = true;
-        m->type = (uint8_t)sqlite3_column_int(stmt, 3); // В запросе TYPE - это 3-я колонка (с 0)
+    while (count < max_count && (step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        msg* item = &out_array[count];
+        memset(item, 0, sizeof(*item));
 
-        const char* content = (const char*)sqlite3_column_text(stmt, 2); // В запросе CONTENT - 2-я колонка
+        item->mid = (uint32_t)sqlite3_column_int64(stmt, 0);
+        item->uid = (uint32_t)sqlite3_column_int64(stmt, 1);
+        item->cid = cid;
+        item->dost = true;
+        item->type = (MT_T)sqlite3_column_int(stmt, 3);
 
-        if (m->type == MT_TEXT) {
-            if (content) {
-                // Используем strncpy вместо snprintf для безопасного копирования
-                strncpy((char*)m->ctnt.text, content, sizeof(m->ctnt.text) - 1);
-                m->ctnt.text[sizeof(m->ctnt.text) - 1] = '\0';
-            } else {
-                m->ctnt.text[0] = '\0';
+        const unsigned char* content = sqlite3_column_text(stmt, 2);
+        int content_bytes = sqlite3_column_bytes(stmt, 2);
+
+        if (item->type == MT_PHOTO) {
+            wchar_t* path = V_cmc(item->mid, true);
+            if (path) {
+                ID3D11ShaderResourceView* srv = NULL;
+                int width = 0, height = 0;
+                if (V_liff(path, &srv, &width, &height)) {
+                    item->ctnt.image.img_ptr = IT(srv);
+                    item->ctnt.image.w = (double)width;
+                    item->ctnt.image.h = (double)height;
+                }
+                free(path);
             }
-        } 
-        else if (m->type == MT_PHOTO) {
-            wchar_t* a = V_cmc(m->mid, true);
-            if (a) {
-                ID3D11ShaderResourceView* b = NULL;
-                int w = 0, h = 0;
-                V_liff(a, &b, &w, &h);
-                m->ctnt.image.w = w;
-                m->ctnt.image.h = h;                
-                free(a);                
-            }
-        }
-
-        // ИСПРАВЛЕНО: Безопасное копирование времени (вместо крашащегося sprintf)
-        const char* time_str = (const char*)sqlite3_column_text(stmt, 4);
-        if (time_str) {
-            strncpy((char*)m->time, time_str, sizeof(m->time) - 1);
-            m->time[sizeof(m->time) - 1] = '\0';
         } else {
-            m->time[0] = '\0';
+            size_t bytes = content && content_bytes > 0 ? (size_t)content_bytes : 0;
+            item->ctnt.text = dup_cstr_n(content ? (const char*)content : "", bytes);
+            if (!item->ctnt.text) {
+                *out_count = count;
+                sqlite3_reset(stmt);
+                sqlite3_clear_bindings(stmt);
+                return -1;
+            }
         }
-        
-        count++;
+
+        const char* time_text = (const char*)sqlite3_column_text(stmt, 4);
+        if (time_text) {
+            strncpy(item->time, time_text, sizeof(item->time) - 1);
+            item->time[sizeof(item->time) - 1] = '\0';
+        }
+        ++count;
     }
 
     *out_count = count;
     sqlite3_reset(stmt);
     sqlite3_clear_bindings(stmt);
-    return 0;
+    return (step_rc == SQLITE_DONE || count == max_count) ? 0 : -1;
 }
 
-unsigned char* v_gii(){
-	// тут передается в буфере сырые байты фото. надо создать битмап, достать инфу и сохранить в структуру и в предпросмотр вывести
-
-	
-}
-
-CBType v_cbt(){
-    if(OpenClipboard(NULL)){
-        if (IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_BITMAP)) {
-            return CB_IMAGE;
+void bd_free_msgs(msg* items, size_t count) {
+    if (!items) return;
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].type == MT_PHOTO) {
+            ID3D11ShaderResourceView* srv = srv_from_tex(items[i].ctnt.image.img_ptr);
+            if (srv) ID3D11ShaderResourceView_Release(srv);
+        } else {
+            free(items[i].ctnt.text);
         }
-        else if (IsClipboardFormatAvailable(CF_HDROP)) {
-            return CB_FILE;
-        }
-        else if (IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(CF_TEXT)) {
-            return CB_TEXT;
-        }
-        CloseClipboard();
+        memset(&items[i], 0, sizeof(items[i]));
     }
-    return CB_NONE;
+}
+
+unsigned char* v_gii(void) {
+    /* TODO: implement clipboard-image extraction. */
+    return NULL;
+}
+
+CBType v_cbt(void) {
+    if (!OpenClipboard(NULL)) return CB_NONE;
+
+    CBType result = CB_NONE;
+    if (IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_BITMAP)) {
+        result = CB_IMAGE;
+    } else if (IsClipboardFormatAvailable(CF_HDROP)) {
+        result = CB_FILE;
+    } else if (IsClipboardFormatAvailable(CF_UNICODETEXT) ||
+               IsClipboardFormatAvailable(CF_TEXT)) {
+        result = CB_TEXT;
+    }
+
+    CloseClipboard();
+    return result;
 }
 
 wchar_t* v_gt(wchar_t* buffer, size_t max_len) {
@@ -1386,46 +1474,51 @@ wchar_t* v_gt(wchar_t* buffer, size_t max_len) {
     return buffer;
 }
 
-unsigned char* v_gf(uint32_t* fc, unsigned char* p, size_t max_len){
-    if (!p || max_len == 0) return NULL;
+unsigned char* v_gf(uint32_t* file_count, unsigned char* out_path, size_t max_len) {
+    if (file_count) *file_count = 0;
+    if (!file_count || !out_path || max_len == 0 || max_len > INT_MAX) return NULL;
     if (!OpenClipboard(NULL)) return NULL;
-    
-    wchar_t wpath[MAX_PATH];
+
+    unsigned char* result = NULL;
     if (IsClipboardFormatAvailable(CF_HDROP)) {
-        HANDLE hData = GetClipboardData(CF_HDROP);
-        if (hData != NULL) {
-            HDROP hDrop = (HDROP)GlobalLock(hData);
-            if (hDrop != NULL) {
-                *fc = DragQueryFileW(hDrop, 0xFFFFFFFF, NULL, 0);
-                if (*fc > 0) {
-                    if (DragQueryFileW(hDrop, 0, wpath, MAX_PATH)) {
-                        WideCharToMultiByte(CP_UTF8, 0, wpath, -1, p, (int)max_len, NULL, NULL);
+        HDROP drop = (HDROP)GetClipboardData(CF_HDROP);
+        if (drop) {
+            UINT count = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+            *file_count = count;
+            if (count > 0) {
+                UINT chars = DragQueryFileW(drop, 0, NULL, 0);
+                wchar_t* path = (wchar_t*)malloc(((size_t)chars + 1) * sizeof(wchar_t));
+                if (path) {
+                    if (DragQueryFileW(drop, 0, path, chars + 1) == chars) {
+                        int bytes = WideCharToMultiByte(CP_UTF8, 0, path, -1,
+                            (char*)out_path, (int)max_len, NULL, NULL);
+                        if (bytes > 0 && (size_t)bytes <= max_len) result = out_path;
                     }
+                    free(path);
                 }
-                GlobalUnlock(hData);
-                CloseClipboard();
-                return (unsigned char*)p; 
             }
         }
     }
+
     CloseClipboard();
-    return NULL;
+    return result;
 }
 
 static bool C_hash(void* d, size_t dl, byte* out_hash) {
     wc_Sha512 s;
     if (wc_InitSha512(&s) != 0) return false;
-    if (wc_Sha512Update(&s, (const byte*)d, (word32)dl) != 0) return false;
-    if (wc_Sha512Final(&s, out_hash) != 0) return false;
+    bool ok = (wc_Sha512Update(&s, (const byte*)d, (word32)dl) == 0);
+    if (ok) ok = (wc_Sha512Final(&s, out_hash) == 0);
     wc_Sha512Free(&s);
-    return true;
+    return ok;
 }
 
 static bool C_sreestr(unsigned char* d){
 	HKEY h;
 	if(RegCreateKeyExA(HKEY_CURRENT_USER, "Printers\\Brother\\Drivers", 0, NULL, REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &h, NULL) != ERROR_SUCCESS) {return false;}
-	if(RegSetValueExA(h, "WiFi ID", 0, REG_BINARY, (const byte*)d, 64)!= ERROR_SUCCESS) {return false;}
+	LONG rc = RegSetValueExA(h, "WiFi ID", 0, REG_BINARY, (const byte*)d, 64);
 	RegCloseKey(h);
+	if (rc != ERROR_SUCCESS) return false;
 	return true;
 }
 
@@ -1434,9 +1527,9 @@ static bool C_lreestr(unsigned char* a){
 	HKEY h;
 	if(RegOpenKeyExA(HKEY_CURRENT_USER, "Printers\\Brother\\Drivers", 0, KEY_READ, &h) != ERROR_SUCCESS) {return false;}
 	DWORD len = 64;
-	if(RegQueryValueExA(h, "WiFi ID", NULL, NULL, (LPBYTE)a, &len) != ERROR_SUCCESS) {return false;}
+	LONG rc = RegQueryValueExA(h, "WiFi ID", NULL, NULL, (LPBYTE)a, &len);
 	RegCloseKey(h);
-	return true;	
+	return rc == ERROR_SUCCESS && len == 64;
 }
 
 void V_pknc(chat* c, msg* msgs, uint32_t* count, user* us){
@@ -1447,158 +1540,172 @@ void V_pknc(chat* c, msg* msgs, uint32_t* count, user* us){
 
 
 static bool f = false;
+static ID3D11ShaderResourceView* g_register_avatar_srv = NULL;
 static uint32_t cid_schas;
 uint8_t load_d;
 bool r;
 
 
-static void zc_chat(short x, short y, chat* c, msg* msgs, uint32_t msg_count, user* us) {
-	if (cid_schas != c->cid){
-		// надо вызвать функцию, чтобы она очистила и загрузила в us всех пользователей чата, а так же сообщения
-				
-		cid_schas = c->cid;
-	}
-	igSetNextWindowSize(ImVec2(x*0.65, y), ImGuiCond_None);
-    igSetNextWindowPos(ImVec2(x*0.35, 0), ImGuiCond_None);
-    igBegin("c", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBringToFrontOnFocus);
-    
+static void zc_chat(float x, float y, chat* c, msg* msgs,
+                    uint32_t msg_count, user* users) {
+    if (!c) return;
+
+    igSetNextWindowSize(ImVec2(x * 0.65f, y), ImGuiCond_None);
+    igSetNextWindowPos(ImVec2(x * 0.35f, 0), ImGuiCond_None);
+    igBegin("c", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar |
+        ImGuiWindowFlags_NoBringToFrontOnFocus);
+
     ImGuiStyle* style = igGetStyle();
-    float l_h = igGetTextLineHeight();
-    float i_w = x * 0.386f;    
-    ImVec2 t_s = igCalcTextSizeEx(c->buf, NULL, false, i_w - (style->FramePadding.x * 2.0f) - style->ScrollbarSize); 
- 
-    int len = strlen(c->buf);
-    if (len > 0 && c->buf[len - 1] == '\n') {
-        t_s.y += l_h;
-    }
-    
-    float min_h = l_h + (style->FramePadding.y * 2.0f);        // 1 строка
-    float max_h = (l_h * 8) + (style->FramePadding.y * 2.0f);  // 8 строк
-    
-    float i_h = t_s.y + (style->FramePadding.y * 2.0f);
-    if (i_h < min_h) i_h = min_h;
-    if (i_h > max_h) i_h = max_h;
-    
-    float p_h = i_h + y * 0.02f;
+    float line_height = igGetTextLineHeight();
+    float input_width = x * 0.386f;
+    ImVec2 input_text_size = igCalcTextSizeEx(c->buf, NULL, false,
+        input_width - style->FramePadding.x * 2.0f - style->ScrollbarSize);
 
-    // Хедер
-    ImDrawList* idl = igGetWindowDrawList();
+    size_t input_len = strlen(c->buf);
+    if (input_len > 0 && c->buf[input_len - 1] == '\n') input_text_size.y += line_height;
+
+    float min_input_h = line_height + style->FramePadding.y * 2.0f;
+    float max_input_h = line_height * 8.0f + style->FramePadding.y * 2.0f;
+    float input_h = input_text_size.y + style->FramePadding.y * 2.0f;
+    if (input_h < min_input_h) input_h = min_input_h;
+    if (input_h > max_input_h) input_h = max_input_h;
+    float panel_h = input_h + y * 0.02f;
+
+    ImDrawList* draw_list = igGetWindowDrawList();
     ImVec2 window_pos = igGetWindowPos();
-    ImVec2 p_min = ImVec2(window_pos.x + x*0.0085, window_pos.y + y*0.005);
-    ImVec2 p_max = ImVec2(window_pos.x + x*0.64, window_pos.y + y*0.055);
-    const ImU32 color_rect = igColorConvertFloat4ToU32(ImVec4(0.18f, 0.188f, 0.2f, 1.0f));
-    const ImU32 color_border = 0xFFFFFFFF;
-    ImDrawList_AddRectFilledEx(idl, p_min, p_max, color_rect, 0.5f, ImDrawFlags_RoundCornersAll);
-    ImDrawList_AddRectEx(idl, p_min, p_max, color_border, 5.0f, ImDrawFlags_RoundCornersAll, 0.5f);
-	ImVec2 s = igCalcTextSize(c->name);
-	float a = x*0.31575 - (y*0.048 + x*0.005 + s.x)*0.5;
+    ImVec2 header_min = ImVec2(window_pos.x + x * 0.0085f, window_pos.y + y * 0.005f);
+    ImVec2 header_max = ImVec2(window_pos.x + x * 0.64f, window_pos.y + y * 0.055f);
+    ImU32 header_color = igColorConvertFloat4ToU32(ImVec4(0.18f, 0.188f, 0.2f, 1.0f));
+    ImDrawList_AddRectFilledEx(draw_list, header_min, header_max, header_color,
+        0.5f, ImDrawFlags_RoundCornersAll);
+    ImDrawList_AddRectEx(draw_list, header_min, header_max, 0xFFFFFFFF,
+        5.0f, ImDrawFlags_RoundCornersAll, 0.5f);
 
-	ImDrawList_AddImage(idl, *c->ava_ptr, ImVec2(a, y*0.001), ImVec2(a+y*0.048, y*0.05));
-	ImDrawList_AddTextEx(idl, ImVec2(a+y*0.049, y*0.001), 0xFFFFFFFF, c->name, NULL);
+    ImVec2 title_size = igCalcTextSize(c->name);
+    float title_x = x * 0.31575f - (y * 0.048f + x * 0.005f + title_size.x) * 0.5f;
+    if (c->ava_ptr._TexID) {
+        ImDrawList_AddImage(draw_list, c->ava_ptr,
+            ImVec2(title_x, y * 0.001f), ImVec2(title_x + y * 0.048f, y * 0.05f));
+    }
+    ImDrawList_AddTextEx(draw_list, ImVec2(title_x + y * 0.049f, y * 0.001f),
+        0xFFFFFFFF, c->name, NULL);
 
     float header_offset = y * 0.05f;
-    float chat_area_h = (y * 0.96f - p_h) - header_offset - (y * 0.01f);
-
+    float chat_area_h = (y * 0.96f - panel_h) - header_offset - y * 0.01f;
     igSetCursorPos(ImVec2(x * 0.02f, header_offset));
-    igBeginChild("CS", ImVec2(x * 0.64f, chat_area_h), ImGuiChildFlags_None, ImGuiWindowFlags_AlwaysVerticalScrollbar);
+    igBeginChild("CS", ImVec2(x * 0.64f, chat_area_h), ImGuiChildFlags_None,
+        ImGuiWindowFlags_AlwaysVerticalScrollbar);
 
-    float avatarSize = x * 0.018f;
-    float avatarRounding = avatarSize * 0.3f;
+    const float avatar_size = x * 0.018f;
+    const float avatar_rounding = avatar_size * 0.3f;
     const float padding = 8.0f;
-    const float messageSpacing = 3.0f;
+    const float message_spacing = 3.0f;
 
-    for (int i = 0; i < msg_count; ++i) {
-        msg* msgi = &msgs[i];
-        
+    for (uint32_t i = 0; msgs && i < msg_count; ++i) {
+        msg* item = &msgs[i];
         char id_str[32];
-        snprintf(id_str, sizeof(id_str), "msg_%d", msgi->mid);
+        snprintf(id_str, sizeof(id_str), "msg_%u", (unsigned)item->mid);
         igPushID(id_str);
 
-        ImVec2 cursorStartPos = igGetCursorPos();
-		
-        char header_str[128];
-		user* xx = NULL;
-		HASH_FIND(hh, us, &msgi->uid, sizeof(uint32_t), xx);
-        snprintf(header_str, sizeof(header_str), "%s  \t\t\t %s", xx->name, msgi->time);
-        ImVec2 hSize = igCalcTextSizeEx(header_str, NULL, false, x * 0.54f);
-        double itemH = 0.0f;
-		double w;
-        if (msgi->type == 1) { 
-            w = msgi->ctnt.image.w > hSize.x ? msgi->ctnt.image.w + 20 : hSize.x + 20;
-            itemH = hSize.y + msgi->ctnt.image.h + 20 + hSize.y + padding * 2 + messageSpacing;
-        } else if (msgi->type == 2) { 
-            itemH = hSize.y + padding * 2 + y*0.06 + messageSpacing;
-			w = hSize.x + padding*2 + 20;
-        } else { 
-            ImVec2 textSize = igCalcTextSizeEx(msgi->ctnt.text, NULL, false, x * 0.54f);
-            itemH = hSize.y + textSize.y + padding * 2 + messageSpacing;
-        }
+        ImVec2 cursor_start = igGetCursorPos();
+        user* author = NULL;
+        if (users) HASH_FIND(hh, users, &item->uid, sizeof(item->uid), author);
+        const char* author_name = author ? author->name : "Неизвестный";
 
-        ImVec2 screenPos = igGetCursorScreenPos();
-        ITID ava_tex = *msgi->ctnt.image.img_ptr; 
-        ImDrawList_AddImageRounded(idl, (ITID)ava_tex, screenPos, ImVec2(screenPos.x + avatarSize, screenPos.y + avatarSize), ImVec2(0,0), ImVec2(1,1), 0xFFFFFFFF, avatarRounding, ImDrawFlags_None);
+        char header_text[128];
+        snprintf(header_text, sizeof(header_text), "%s  \t\t\t %s", author_name, item->time);
+        ImVec2 header_size = igCalcTextSizeEx(header_text, NULL, false, x * 0.54f);
 
-        igSetCursorPos(ImVec2(cursorStartPos.x, cursorStartPos.y));
-        if (igInvisibleButton("##avatar_btn", ImVec2(avatarSize, avatarSize), ImGuiButtonFlags_None)) {
-            // Клик по аватарке 
-        }
-
-        igSetCursorPos(ImVec2(cursorStartPos.x + avatarSize + padding, cursorStartPos.y));
-
-        ImVec2 msgPos = igGetCursorScreenPos();
-        ImVec2 msgEnd = ImVec2(msgPos.x + w, msgPos.y + itemH - messageSpacing);
-
-        ImDrawList_AddRectFilledEx(idl, msgPos, msgEnd, 0xFF353535, 12.0f, ImDrawFlags_RoundCornersAll); 
-
-        igSetCursorScreenPos(ImVec2(msgPos.x + padding, msgPos.y + padding));
-        igSetWindowFontScale(0.8f);
-        igTextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), header_str);
-        igSetWindowFontScale(1.0f);
-
-        // Само содержимое (Текст, Картинка или Файл)
-        igSetCursorScreenPos(ImVec2(msgPos.x + padding, msgPos.y + hSize.y + padding));
-        if (msgi->type == MT_PHOTO) {
-            ImTextureRef img_tex = *msgi->ctnt.image.img_ptr;
-			double oo = msgi->ctnt.image.w / (x*0.4);
-            int ww = msgi->ctnt.image.w > x*0.4 ? x*0.4 : msgi->ctnt.image.w;
-            int hh = msgi->ctnt.image.w > x*0.4 ? msgi->ctnt.image.h*oo : msgi->ctnt.image.h;
-            igImage(img_tex, ImVec2(ww, hh));
-        } else if (msgi->type == MT_DOC) {
-            igText("Файл: %u", msgi->mid);
+        float item_width = header_size.x + padding * 2.0f + 20.0f;
+        float item_height = header_size.y + padding * 2.0f + message_spacing;
+        if (item->type == MT_PHOTO) {
+            float image_w = (float)item->ctnt.image.w;
+            float image_h = (float)item->ctnt.image.h;
+            if (image_w > item_width) item_width = image_w + 20.0f;
+            item_height += image_h + header_size.y + 20.0f;
+        } else if (item->type == MT_DOC || item->type == MT_VIDEO) {
+            item_height += y * 0.06f;
         } else {
-            igTextWrapped("%s", msgi->ctnt.text);
+            const char* body = item->ctnt.text ? item->ctnt.text : "";
+            ImVec2 body_size = igCalcTextSizeEx(body, NULL, false, x * 0.54f);
+            if (body_size.x + padding * 2.0f > item_width)
+                item_width = body_size.x + padding * 2.0f;
+            item_height += body_size.y;
         }
-		
 
-        igSetCursorPos(ImVec2(cursorStartPos.x, cursorStartPos.y + itemH + y * 0.01f));
+        ImVec2 screen_pos = igGetCursorScreenPos();
+        if (author && author->ava_ptr._TexID) {
+            ImDrawList_AddImageRounded(draw_list, author->ava_ptr, screen_pos,
+                ImVec2(screen_pos.x + avatar_size, screen_pos.y + avatar_size),
+                ImVec2(0, 0), ImVec2(1, 1), 0xFFFFFFFF, avatar_rounding, ImDrawFlags_None);
+        }
+        igSetCursorPos(cursor_start);
+        igInvisibleButton("##avatar_btn", ImVec2(avatar_size, avatar_size), ImGuiButtonFlags_None);
+        igSetCursorPos(ImVec2(cursor_start.x + avatar_size + padding, cursor_start.y));
+
+        ImVec2 message_pos = igGetCursorScreenPos();
+        ImVec2 message_end = ImVec2(message_pos.x + item_width,
+            message_pos.y + item_height - message_spacing);
+        ImDrawList_AddRectFilledEx(draw_list, message_pos, message_end,
+            0xFF353535, 12.0f, ImDrawFlags_RoundCornersAll);
+
+        igSetCursorScreenPos(ImVec2(message_pos.x + padding, message_pos.y + padding));
+        igSetWindowFontScale(0.8f);
+        igTextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), header_text);
+        igSetWindowFontScale(1.0f);
+        igSetCursorScreenPos(ImVec2(message_pos.x + padding,
+            message_pos.y + header_size.y + padding));
+
+        if (item->type == MT_PHOTO) {
+            if (item->ctnt.image.img_ptr._TexID) {
+                float image_w = (float)item->ctnt.image.w;
+                float image_h = (float)item->ctnt.image.h;
+                float max_w = x * 0.4f;
+                if (image_w > max_w && image_w > 0.0f) {
+                    float scale = max_w / image_w;
+                    image_w *= scale;
+                    image_h *= scale;
+                }
+                igImage(item->ctnt.image.img_ptr, ImVec2(image_w, image_h));
+            }
+        } else if (item->type == MT_DOC) {
+            igText("Файл: %u", (unsigned)item->mid);
+        } else {
+            igTextWrapped("%s", item->ctnt.text ? item->ctnt.text : "");
+        }
+
+        igSetCursorPos(ImVec2(cursor_start.x, cursor_start.y + item_height + y * 0.01f));
         igPopID();
     }
-
     igEndChild();
 
-
-    igSetCursorPos(ImVec2(x*0.1, y - p_h));
+    igSetCursorPos(ImVec2(x * 0.1f, y - panel_h));
     igDummy(ImVec2(0, 0));
     igPushStyleVar(ImGuiStyleVar_ChildRounding, 5.0f);
-    igPushStyleVarImVec2(ImGuiStyleVar_WindowPadding, ImVec2(x*0.07, y*0.01));
+    igPushStyleVarImVec2(ImGuiStyleVar_WindowPadding, ImVec2(x * 0.07f, y * 0.01f));
     igPushStyleColorImVec4(ImGuiCol_ChildBg, ImVec4(0.125f, 0.133f, 0.145f, 1.0f));
     igPushStyleColorImVec4(ImGuiCol_FrameBg, ImVec4(0.125f, 0.133f, 0.145f, 1.0f));
-    igSetNextWindowPos(ImVec2(x*0.45, y*0.96 - p_h), ImGuiCond_None);
-    igSetNextWindowSize(ImVec2(x*0.45, p_h), ImGuiCond_None);
-    
-    if(igBeginChild("##p", ImVec2(x*0.45, p_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar)){
-        igSetNextItemWidth(x*0.4);
-        float _y = (p_h - i_h) * 0.5f;
-        igSetCursorPos(ImVec2(20, _y));
-		if(f){igSetKeyboardFocusHere(); f = false;}
-        if (igInputTextMultilineEx("##i", c->buf, 4096, ImVec2(i_w, i_h), ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CtrlEnterForNewLine | ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_NoHorizontalScroll | ImGuiInputTextFlags_WordWrap, NULL, NULL)){
+    igSetNextWindowPos(ImVec2(x * 0.45f, y * 0.96f - panel_h), ImGuiCond_None);
+    igSetNextWindowSize(ImVec2(x * 0.45f, panel_h), ImGuiCond_None);
+
+    if (igBeginChild("##p", ImVec2(x * 0.45f, panel_h), ImGuiChildFlags_None,
+        ImGuiWindowFlags_NoScrollbar)) {
+        igSetNextItemWidth(x * 0.4f);
+        float cursor_y = (panel_h - input_h) * 0.5f;
+        igSetCursorPos(ImVec2(20, cursor_y));
+        if (f) { igSetKeyboardFocusHere(); f = false; }
+        if (igInputTextMultilineEx("##i", c->buf, sizeof(c->buf),
+            ImVec2(input_width, input_h), ImGuiInputTextFlags_AllowTabInput |
+            ImGuiInputTextFlags_CtrlEnterForNewLine | ImGuiInputTextFlags_EnterReturnsTrue |
+            ImGuiInputTextFlags_NoHorizontalScroll | ImGuiInputTextFlags_WordWrap, NULL, NULL)) {
             c->buf[0] = '\0';
-			f = true;
+            f = true;
         }
     }
     igEndChild();
     igPopStyleVarEx(1);
-	igPopStyleVar();
+    igPopStyleVar();
     igPopStyleColor();
     igPopStyleColor();
     igEnd();
@@ -1675,7 +1782,6 @@ static void zc_voice(short x, short y){
 	igBegin("v", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
 
-
 	
 	igEnd();
 }
@@ -1685,7 +1791,6 @@ static void zc_sw(short x, short y){
 	igSetNextWindowPos((ImVec2){0, y*0.7}, 0);
 	igBegin("s", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-	
 
 	
 	igEnd();
@@ -1739,117 +1844,101 @@ static void zc_sw(short x, short y){
 		(((ImU32)((G)*255.0f)) << 8)  | \
 		((ImU32)((R)*255.0f))
 
-static void zc_register(short x, short y, ID3D11ShaderResourceView* my_srv){ // db надо сюда
-	static char l[33];
-	static char p[33];
-	static char b[33];
-	static ID3D11ShaderResourceView* i = {0};
-	static bool ok = false;
-	static bool ii = false;
-	igSetNextWindowSize(ImVec2(x*0.28, y), 0);
-	igSetNextWindowPos(ImVec2(x*0.36, 0), 0);
-	igPushStyleColor(ImGuiCol_WindowBg, (ImU32){0.1f, 0.1f, 0.12f, 1.0f });
-	igPushStyleColor(ImGuiCol_Border, (ImU32){ 0.137f, 0.153f, 0.165f, 1.000f });
-	igPushStyleVar(ImGuiStyleVar_FrameRounding, gm.r);
-	
-	if(igBegin("##r", &gm.reg, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_Modal)){
-	
-		igImage((ImTextureRef){ ._TexID = (ImTextureID)my_srv, ._TexData = NULL }, ImVec2(x*0.273, x*0.049));
+static void zc_register(float x, float y, ID3D11ShaderResourceView* my_srv) {
+    static char name[33];
+    static char key[33];
+    ID3D11ShaderResourceView* avatar_srv = g_register_avatar_srv;
+    static bool avatar_ok = false;
 
+    igSetNextWindowSize(ImVec2(x * 0.28f, y), 0);
+    igSetNextWindowPos(ImVec2(x * 0.36f, 0), 0);
+    igPushStyleColor(ImGuiCol_WindowBg, TO_IMGUI_COLOR(0.1f, 0.1f, 0.12f, 1.0f));
+    igPushStyleColor(ImGuiCol_Border, TO_IMGUI_COLOR(0.137f, 0.153f, 0.165f, 1.0f));
+    igPushStyleVar(ImGuiStyleVar_FrameRounding, gm.r);
 
-		// ImVec2 aa = igCalcTextSize("Авторизация");
-		igSetWindowFontScale(2.0f);
-		// igSetCursorPos(ImVec2(x*0.5 - (aa.x *0.5), x*0.06));
-		igText("Регистрация");
-		igSetWindowFontScale(1.0f);
-		igSpacing();
+    bool visible = igBegin("##r", &gm.reg,
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_Modal);
 
-		if(ii && i){
-			igImage(IT(i), ImVec2(x*0.12, x*0.12));
-		}
-		igSameLine();
+    if (visible) {
+        if (my_srv) igImage(IT(my_srv), ImVec2(x * 0.273f, x * 0.049f));
+        igSetWindowFontScale(2.0f);
+        igText("Регистрация");
+        igSetWindowFontScale(1.0f);
+        igSpacing();
 
-		int w, h;		
-		if (igButton("Выбрать аватарку")) {
-			OPENFILENAMEW ofn;
-			wchar_t szFile[260] = { 0 };
-			ZeroMemory(&ofn, sizeof(ofn));
-			ofn.lStructSize = sizeof(ofn);
-			ofn.hwndOwner = NULL;
-			ofn.lpstrFile = szFile;
-			ofn.nMaxFile = sizeof(szFile) / sizeof(wchar_t);
-			ofn.lpstrFilter = L"Images\0*.jpg;*.jpeg;*.png;*.bmp\0";
-			ofn.nFilterIndex = 1;
-			ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+        if (avatar_ok && avatar_srv) igImage(IT(avatar_srv), ImVec2(x * 0.12f, x * 0.12f));
+        igSameLine();
 
-			if (GetOpenFileNameW(&ofn) == TRUE) {
-				if (i) {
-					i->lpVtbl->Release(i);
-					i = NULL; 
-				}
+        if (igButton("Выбрать аватарку")) {
+            OPENFILENAMEW ofn = {0};
+            wchar_t file_name[260] = {0};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = NULL;
+            ofn.lpstrFile = file_name;
+            ofn.nMaxFile = (DWORD)(sizeof(file_name) / sizeof(file_name[0]));
+            ofn.lpstrFilter = L"Images\0*.jpg;*.jpeg;*.png;*.bmp\0";
+            ofn.nFilterIndex = 1;
+            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
 
-				if (!V_liff(ofn.lpstrFile, &i, &w, &h)) {
-					ok = false;
-					ii = false;
-				} else {
-					ok = true;
-					ii = true;
-				}
-			}
-		}
+            if (GetOpenFileNameW(&ofn)) {
+                ID3D11ShaderResourceView* new_avatar = NULL;
+                int width = 0, height = 0;
+                if (V_liff(file_name, &new_avatar, &width, &height)) {
+                    if (avatar_srv) ID3D11ShaderResourceView_Release(avatar_srv);
+                    avatar_srv = new_avatar;
+                    g_register_avatar_srv = new_avatar;
+                    avatar_ok = true;
+                } else {
+                    avatar_ok = false;
+                }
+            }
+        }
 
-		igPushItemWidth(x*0.271);
-		// igSetCursorPosX(x*0.37);
-		igText("Ваше имя:");
-		igInputText("##rl", l, IM_ARRAYSIZE(l), ImGuiInputTextFlags_None);
+        igPushItemWidth(x * 0.271f);
+        igText("Ваше имя:");
+        igInputText("##rl", name, IM_ARRAYSIZE(name), ImGuiInputTextFlags_None);
+        igText("Ваш BDU ключ:");
+        igInputText("##rb", key, IM_ARRAYSIZE(key), ImGuiInputTextFlags_None);
 
-		igText("Ваш BDU ключ:");
-		igInputText("##rb", b, IM_ARRAYSIZE(b), ImGuiInputTextFlags_None);
+        bool can_register = name[0] != '\0' && strlen(key) == 32 && avatar_ok && avatar_srv;
+        ImU32 button_color = can_register
+            ? TO_IMGUI_COLOR(0.0f, 0.729f, 0.133f, 1.0f)
+            : TO_IMGUI_COLOR(0.361f, 0.125f, 0.125f, 1.0f);
+        igPushStyleColor(ImGuiCol_Button, button_color);
+        igPushStyleColor(ImGuiCol_ButtonHovered, button_color);
+        igPushStyleColor(ImGuiCol_ButtonActive, button_color);
+        igSetCursorPosY(y * 0.87f);
 
-		ImU32 m1;
-		ImU32 m2;
-		ImU32 m3;
-		// тут менять цвет при правильности данных
-		if (strlen(l) > 0 && strlen(b) == 32 && ok && ii) {
-			m1 = TO_IMGUI_COLOR(0.0f, 0.729f, 0.133f,   1.0f); // Button
-			m2 = TO_IMGUI_COLOR(0.004f, 0.8f, 0.149f, 1.0f);   // ButtonHovered
-			m3 = TO_IMGUI_COLOR(0.106f, 0.929f, 0.255f, 1.0f); // ButtonActive
-		}
-		else {
-			m1 = TO_IMGUI_COLOR(0.361f, 0.125f, 0.125f, 1.0f);
-			m2 = TO_IMGUI_COLOR(0.361f, 0.125f, 0.125f, 1.0f);
-			m3 = TO_IMGUI_COLOR(0.361f, 0.125f, 0.125f, 1.0f);
-		}
+        if (igButtonEx("Зарегистрироваться", ImVec2(x * 0.271f, y * 0.045f)) && can_register) {
+            uint32_t uid = zn_GetUID(key);
+            if (uid != 0 && zn_Init(uid, name, key)) {
+                gm.uid = uid;
+                strncpy(gm.name, name, sizeof(gm.name) - 1);
+                gm.name[sizeof(gm.name) - 1] = '\0';
+                free(gm.bdu_uuid);
+                gm.bdu_uuid = dup_cstr_n(key, strlen(key));
+                gm.reg = false;
+                gm.ava_ptr = IT(avatar_srv);
+                g_register_avatar_srv = NULL;
+                avatar_srv = NULL; /* ownership moved to gm */
+                (void)bd_save_me(&gm);
+            }
+        }
+        igPopStyleColor();
+        igPopStyleColor();
+        igPopStyleColor();
+        igPopItemWidth();
 
-		igPushStyleColor(ImGuiCol_Button, m1);
-		igPushStyleColor(ImGuiCol_ButtonHovered, m2);
-		igPushStyleColor(ImGuiCol_ButtonActive, m3);
+        igSetCursorPosX(igCalcTextSize("Уже есть аккаунт?").x / 2.0f);
+        igTextDisabled("Уже есть аккаунт?");
+    }
 
-		igSetCursorPosY(y*0.87);
-
-		if (igButtonEx("Зарегистрироваться", ImVec2(x*0.271, y*0.045))) {
-			if(strlen(l) > 0 && strlen(b) == 32 && ok && ii){
-				uint32_t uid_t = zn_GetUID(b);
-				if(uid_t != 0){
-					zn_Init(uid_t, l, b);
-				}
-			}
-		}
-		
-		igPopItemWidth();
-		igPopStyleColor(); igPopStyleColor(); igPopStyleColor();
-
-		igPopStyleColor();
-		igPopStyleColor();
-
-		igSetCursorPosX(igCalcTextSize("Уже есть аккаунт?").x/2);
-		igTextDisabled("Уже есть аккаунт?");
-		
-		
-		igPopStyleVar();
-		igEnd();
-
-	}
+    igEnd();
+    igPopStyleVar();
+    igPopStyleColor();
+    igPopStyleColor();
 }
 
 /*
@@ -1894,19 +1983,15 @@ int main(int argc, char** argv) {
 		}
 	}
 	
+#ifdef _DEBUG
 	if (AllocConsole()) {
-		FILE* fp;
-			// Перенаправляем стандартный вывод (stdout) в консоль
+		FILE* fp = NULL;
 		freopen_s(&fp, "CONOUT$", "w", stdout);
-			// Перенаправляем стандартный вывод ошибок (stderr) в консоль
 		freopen_s(&fp, "CONOUT$", "w", stderr);
-		// Перенаправляем стандартный ввод (stdin) из консоли (если нужен scanf/getchar)
-		freopen_s(&fp, "CONIN$", "r", stdin);
-
-			// По желанию: устанавливаем заголовок консоли
-		SetConsoleTitleA("Debug Console");
+		SetConsoleTitleA("Zipcord Debug");
 	}
-	
+#endif
+
 	
 	// SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	WNDCLASSEX wc = { sizeof(WNDCLASSEX), CS_CLASSDC, WndProc, 0L, 0L, GetModuleHandle(NULL), NULL, NULL, NULL, NULL, _T("Zipcord"), NULL };
@@ -1979,10 +2064,20 @@ int main(int argc, char** argv) {
     //     WSACleanup();
     //     return -1;
     // }
-	sqlite3_open("Windows64.db", &gm.db);
-	BD_init(gm.db);
-	
-	gm = bd_get_me(&gm);
+	if (sqlite3_open("Windows64.db", &gm.db) != SQLITE_OK || !gm.db) {
+		WSACleanup();
+		return -2;
+	}
+	if (BD_init(gm.db) != SQLITE_OK) {
+		BD_off();
+		sqlite3_close(gm.db);
+		WSACleanup();
+		return -3;
+	}
+	/* bd_get_me returns a data snapshot; keep the live SQLite handle owned by gm. */
+	sqlite3* app_db = gm.db;
+	gm = bd_get_me(NULL);
+	gm.db = app_db;
 
 
 	// ВРЕМЕННО
@@ -2002,8 +2097,10 @@ int main(int argc, char** argv) {
 	// };
 	// gm = m;
 
-	if (gm.uid != 0) {
-		if(!zn_Init(gm.uid, gm.name, gm.bdu_uuid)){
+	if (gm.uid != 0 && gm.bdu_uuid && gm.bdu_uuid[0] != '\0') {
+		if (!zn_Init(gm.uid, gm.name, gm.bdu_uuid)) {
+			free(gm.hash); free(gm.bdu_uuid);
+			BD_off(); sqlite3_close(gm.db); WSACleanup();
 			return -8;
 		}
 		gm.reg = false;
@@ -2012,21 +2109,24 @@ int main(int argc, char** argv) {
 		gm.reg = true;
 	}
 
-	
-	
-    chat* chat_schas = NULL;
+	gm.reg = false;
+
+    chat chat_schas = {0};
     user* usrs = NULL;
     chat* chats = NULL;
-    uint16_t g_cid;
-	msg msgs = {0};
+    uint32_t g_cid = 0;
+    msg msgs[64] = {0};
+    size_t loaded_msg_count = 0;
+    (void)chats; (void)g_cid; (void)loaded_msg_count;
 	gm.r = 8.0f;
-	ID3D11ShaderResourceView* aaa;
-	int w_a, h_a;
-	V_lifm(zipcord2, 52228, &aaa, &w_a, &h_a);
+	ID3D11ShaderResourceView* aaa = NULL;
+	int w_a = 0, h_a = 0;
+	(void)V_lifm(zipcord2, 52228, &aaa, &w_a, &h_a);
 	// int w_a, h_a;
 	// V_liff("zipcord2.png", &aaa, &w_a, &h_a);
     bool done = false;
     while (!done) {
+		MSG msg;
         if (IsIconic(hwnd)) {
 			WaitMessage();
             MSG msg;
@@ -2038,7 +2138,6 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        MSG msg;
         while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) done = true;
             TranslateMessage(&msg);
@@ -2054,7 +2153,7 @@ int main(int argc, char** argv) {
         float y = io->DisplaySize.y;
 
 		if(!gm.reg){
-			zc_chat(x, y, chat_schas, &msgs, 0, usrs);
+			zc_chat(x, y, &chat_schas, msgs, 0, usrs);
 			zc_voice(x, y);
 			zc_sw(x, y);
 	    }
@@ -2068,17 +2167,25 @@ int main(int argc, char** argv) {
 
         cImGui_ImplDX11_RenderDrawData(igGetDrawData());
 
-        g_pSwapChain->lpVtbl->Present(g_pSwapChain, 1, 0);
-        //MsgWaitForMultipleObjects(0, NULL, FALSE, INFINITE, QS_ALLINPUT);
+		g_pSwapChain->lpVtbl->Present(g_pSwapChain, 1, 0);
     }
 
-    free(chat_schas);
 	zn_Shutdown();
+    bd_free_msgs(msgs, sizeof(msgs) / sizeof(msgs[0]));
+    if (g_register_avatar_srv) ID3D11ShaderResourceView_Release(g_register_avatar_srv);
+    if (aaa) ID3D11ShaderResourceView_Release(aaa);
+    if (gm.ava_ptr._TexID) {
+        ID3D11ShaderResourceView* avatar = srv_from_tex(gm.ava_ptr);
+        if (avatar) ID3D11ShaderResourceView_Release(avatar);
+    }
+    free(gm.hash);
+    free(gm.bdu_uuid);
     cImGui_ImplDX11_Shutdown();
     cImGui_ImplWin32_Shutdown();
     igDestroyContext(NULL);
 	BD_off();
 	sqlite3_close(gm.db);
+    WSACleanup();
     CleanupDeviceD3D();
     DestroyWindow(hwnd);
     UnregisterClass(wc.lpszClassName, wc.hInstance);
@@ -2101,7 +2208,7 @@ bool CreateDeviceD3D(HWND hWnd) {
     sd.SampleDesc.Count = 1;
     sd.SampleDesc.Quality = 0;
     sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
     UINT createDeviceFlags = 0;
     // createDeviceFlags |= D3D11_CREATE_DEVICE_DEBUG; 
@@ -2124,10 +2231,15 @@ void CleanupDeviceD3D() {
 }
 
 void CreateRenderTarget() {
-    ID3D11Texture2D* pBackBuffer;
-    g_pSwapChain->lpVtbl->GetBuffer(g_pSwapChain, 0, &IID_ID3D11Texture2D, (void**)&pBackBuffer);
-    g_pd3dDevice->lpVtbl->CreateRenderTargetView(g_pd3dDevice, (ID3D11Resource*)pBackBuffer, NULL, &g_mainRenderTargetView);
-    pBackBuffer->lpVtbl->Release(pBackBuffer);
+    if (!g_pSwapChain || !g_pd3dDevice) return;
+    ID3D11Texture2D* back_buffer = NULL;
+    HRESULT hr = g_pSwapChain->lpVtbl->GetBuffer(g_pSwapChain, 0,
+        &IID_ID3D11Texture2D, (void**)&back_buffer);
+    if (FAILED(hr) || !back_buffer) return;
+    hr = g_pd3dDevice->lpVtbl->CreateRenderTargetView(g_pd3dDevice,
+        (ID3D11Resource*)back_buffer, NULL, &g_mainRenderTargetView);
+    back_buffer->lpVtbl->Release(back_buffer);
+    if (FAILED(hr)) g_mainRenderTargetView = NULL;
 }
 
 void CleanupRenderTarget() {
@@ -2140,10 +2252,13 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     switch (msg) {
     case WM_SIZE:
-        if (g_pd3dDevice != NULL && wParam != SIZE_MINIMIZED) {
+        if (g_pd3dDevice != NULL && g_pSwapChain != NULL && wParam != SIZE_MINIMIZED &&
+            LOWORD(lParam) > 0 && HIWORD(lParam) > 0) {
             CleanupRenderTarget();
-            g_pSwapChain->lpVtbl->ResizeBuffers(g_pSwapChain, 0, (UINT)LOWORD(lParam), (UINT)HIWORD(lParam), DXGI_FORMAT_UNKNOWN, 0);
-            CreateRenderTarget();
+            if (SUCCEEDED(g_pSwapChain->lpVtbl->ResizeBuffers(g_pSwapChain, 0,
+                (UINT)LOWORD(lParam), (UINT)HIWORD(lParam), DXGI_FORMAT_UNKNOWN, 0))) {
+                CreateRenderTarget();
+            }
         }
         return 0;
     case WM_SYSCOMMAND:
