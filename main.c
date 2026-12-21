@@ -100,6 +100,12 @@ const wchar_t* WCHART_PATH = L"C:\\Klei\\DoNotOpen";
 #define IT(x) ((ImTextureRef){ ._TexID = (ImTextureID)x, ._TexData = NULL })
 #define YA_LINK "https://disk.yandex.ru/i/cvgt2udewF2JiQ"
 
+#define TO_IMGUI_COLOR(R, G, B, A) \
+		(((ImU32)((A)*255.0f)) << 24) | \
+		(((ImU32)((B)*255.0f)) << 16) | \
+		(((ImU32)((G)*255.0f)) << 8)  | \
+		((ImU32)((R)*255.0f))
+
 static ID3D11Device*            g_pd3dDevice           = NULL;
 static ID3D11DeviceContext*     g_pd3dDeviceContext    = NULL;
 static IDXGISwapChain*          g_pSwapChain           = NULL;
@@ -1552,9 +1558,7 @@ static void zc_chat(float x, float y, chat* c, msg* msgs,
 
     igSetNextWindowSize(ImVec2(x * 0.65f, y), ImGuiCond_None);
     igSetNextWindowPos(ImVec2(x * 0.35f, 0), ImGuiCond_None);
-    igBegin("c", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-        ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar |
-        ImGuiWindowFlags_NoBringToFrontOnFocus);
+    igBegin("c", NULL, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
     ImGuiStyle* style = igGetStyle();
     float line_height = igGetTextLineHeight();
@@ -1702,6 +1706,7 @@ static void zc_chat(float x, float y, chat* c, msg* msgs,
             c->buf[0] = '\0';
             f = true;
         }
+		if (igIsItemHovered(0)) igSetMouseCursor(ImGuiMouseCursor_TextInput);
     }
     igEndChild();
     igPopStyleVarEx(1);
@@ -1838,12 +1843,419 @@ static void zc_sw(short x, short y){
 
 // сюда надо бы добавить генерацию ключей
 
-#define TO_IMGUI_COLOR(R, G, B, A) \
-		(((ImU32)((A)*255.0f)) << 24) | \
-		(((ImU32)((B)*255.0f)) << 16) | \
-		(((ImU32)((G)*255.0f)) << 8)  | \
-		((ImU32)((R)*255.0f))
 
+
+static bool zc_avatar_crop_widget(
+    const char* id_label,
+    ID3D11Device* device,
+    ID3D11DeviceContext* ctx,
+    ID3D11ShaderResourceView* ava_in,
+    ID3D11ShaderResourceView** ava_out,
+    float draw_x,
+    float draw_y,
+    float max_x,
+    int out_size)
+{
+    if (!device || !ctx || !ava_in || !ava_out || max_x <= 16.0f) {
+        return false;
+    }
+    if (out_size <= 0) {
+        out_size = 256;
+    }
+
+    ID3D11Resource* base_res = NULL;
+    ID3D11ShaderResourceView_GetResource(ava_in, &base_res);
+    if (!base_res) {
+        return false;
+    }
+
+    ID3D11Texture2D* src_tex = NULL;
+    HRESULT hr = base_res->lpVtbl->QueryInterface(base_res, &IID_ID3D11Texture2D, (void**)&src_tex);
+    base_res->lpVtbl->Release(base_res);
+    if (FAILED(hr) || !src_tex) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC src_desc;
+    ID3D11Texture2D_GetDesc(src_tex, &src_desc);
+    if (src_desc.Width == 0 || src_desc.Height == 0) {
+        ID3D11Texture2D_Release(src_tex);
+        return false;
+    }
+
+    const float tex_w = (float)src_desc.Width;
+    const float tex_h = (float)src_desc.Height;
+    const float aspect = tex_h / tex_w;
+    const float img_w = max_x;
+    const float img_h = max_x * aspect;
+
+    typedef struct {
+        bool initialized;
+        float x;
+        float y;
+        float size;
+        int active_handle;
+        ImVec2 drag_start_mouse;
+        float start_sx, start_sy, start_ss;
+    } CropState;
+
+    static CropState s = {0};
+
+    const float min_side_px = 32.0f;
+    const float max_side_px = (img_w < img_h) ? img_w : img_h;
+
+    if (!s.initialized) {
+        float init_side = max_side_px * 0.8f;
+        if (init_side < min_side_px) init_side = max_side_px;
+        s.x = (img_w - init_side) * 0.5f;
+        s.y = (img_h - init_side) * 0.5f;
+        s.size = init_side;
+        s.initialized = true;
+    }
+
+    if (s.size > max_side_px) s.size = max_side_px;
+    if (s.size < min_side_px && max_side_px >= min_side_px) s.size = min_side_px;
+    if (s.x < 0.0f) s.x = 0.0f;
+    if (s.y < 0.0f) s.y = 0.0f;
+    if (s.x + s.size > img_w) s.x = img_w - s.size;
+    if (s.y + s.size > img_h) s.y = img_h - s.size;
+
+    ImGuiIO* io = igGetIO();
+    ImDrawList* dl = igGetWindowDrawList();
+
+    ImVec2 img_min = { draw_x, draw_y };
+    ImVec2 img_max = { draw_x + img_w, draw_y + img_h };
+
+    igSetCursorScreenPos(img_min);
+    ImDrawList_AddImageEx(dl, IT(ava_in), img_min, img_max, (ImVec2){0, 0}, (ImVec2){1, 1}, IM_COL32_WHITE);
+
+    char btn_id[128];
+    snprintf(btn_id, sizeof(btn_id), "##crop_area_%s", id_label ? id_label : "ava");
+    igSetCursorScreenPos(img_min);
+    igInvisibleButton(btn_id, (ImVec2){ img_w, img_h }, ImGuiButtonFlags_MouseButtonLeft);
+
+    const ImVec2 mouse = io->MousePos;
+    const float grab = 8.0f;
+
+    ImVec2 box_min = { img_min.x + s.x, img_min.y + s.y };
+    ImVec2 box_max = { box_min.x + s.size, box_min.y + s.size };
+
+    int hover_handle = 0;
+    const ImVec2 c_tl = box_min;
+    const ImVec2 c_tr = { box_max.x, box_min.y };
+    const ImVec2 c_br = box_max;
+    const ImVec2 c_bl = { box_min.x, box_max.y };
+
+    float d_tl = hypotf(mouse.x - c_tl.x, mouse.y - c_tl.y);
+    float d_tr = hypotf(mouse.x - c_tr.x, mouse.y - c_tr.y);
+    float d_br = hypotf(mouse.x - c_br.x, mouse.y - c_br.y);
+    float d_bl = hypotf(mouse.x - c_bl.x, mouse.y - c_bl.y);
+
+    if (d_tl <= grab) hover_handle = 2;
+    else if (d_tr <= grab) hover_handle = 3;
+    else if (d_br <= grab) hover_handle = 4;
+    else if (d_bl <= grab) hover_handle = 5;
+    else if (mouse.y >= box_min.y && mouse.y <= box_max.y && fabsf(mouse.x - box_min.x) <= grab) hover_handle = 6;
+    else if (mouse.y >= box_min.y && mouse.y <= box_max.y && fabsf(mouse.x - box_max.x) <= grab) hover_handle = 7;
+    else if (mouse.x >= box_min.x && mouse.x <= box_max.x && fabsf(mouse.y - box_min.y) <= grab) hover_handle = 8;
+    else if (mouse.x >= box_min.x && mouse.x <= box_max.x && fabsf(mouse.y - box_max.y) <= grab) hover_handle = 9;
+    else if (mouse.x >= box_min.x && mouse.x <= box_max.x && mouse.y >= box_min.y && mouse.y <= box_max.y) hover_handle = 1;
+
+    if (igIsItemActivated() && hover_handle != 0) {
+        s.active_handle = hover_handle;
+        s.drag_start_mouse = mouse;
+        s.start_sx = s.x;
+        s.start_sy = s.y;
+        s.start_ss = s.size;
+    }
+
+    if (igIsItemActive() && s.active_handle != 0) {
+        float dx = mouse.x - s.drag_start_mouse.x;
+        float dy = mouse.y - s.drag_start_mouse.y;
+
+        if (s.active_handle == 1) {
+            s.x = s.start_sx + dx;
+            s.y = s.start_sy + dy;
+            if (s.x < 0.0f) s.x = 0.0f;
+            if (s.y < 0.0f) s.y = 0.0f;
+            if (s.x + s.size > img_w) s.x = img_w - s.size;
+            if (s.y + s.size > img_h) s.y = img_h - s.size;
+        } else {
+            float anchor_x = s.start_sx;
+            float anchor_y = s.start_sy;
+            float delta_side = 0.0f;
+
+            switch (s.active_handle) {
+                case 2: anchor_x = s.start_sx + s.start_ss; anchor_y = s.start_sy + s.start_ss; delta_side = (fabsf(dx) > fabsf(dy)) ? -dx : -dy; break;
+                case 3: anchor_x = s.start_sx;               anchor_y = s.start_sy + s.start_ss; delta_side = (fabsf(dx) > fabsf(dy)) ?  dx : -dy; break;
+                case 4: anchor_x = s.start_sx;               anchor_y = s.start_sy;               delta_side = (fabsf(dx) > fabsf(dy)) ?  dx :  dy; break;
+                case 5: anchor_x = s.start_sx + s.start_ss; anchor_y = s.start_sy;               delta_side = (fabsf(dx) > fabsf(dy)) ? -dx :  dy; break;
+                case 6: anchor_x = s.start_sx + s.start_ss; anchor_y = s.start_sy + s.start_ss * 0.5f; delta_side = -dx; break;
+                case 7: anchor_x = s.start_sx;               anchor_y = s.start_sy + s.start_ss * 0.5f; delta_side =  dx; break;
+                case 8: anchor_x = s.start_sx + s.start_ss * 0.5f; anchor_y = s.start_sy + s.start_ss; delta_side = -dy; break;
+                case 9: anchor_x = s.start_sx + s.start_ss * 0.5f; anchor_y = s.start_sy;               delta_side =  dy; break;
+            }
+
+            float new_size = s.start_ss + delta_side;
+            if (new_size < min_side_px) new_size = min_side_px;
+            if (new_size > max_side_px) new_size = max_side_px;
+
+            float new_x = s.start_sx;
+            float new_y = s.start_sy;
+
+            if (s.active_handle == 2 || s.active_handle == 5 || s.active_handle == 6) new_x = anchor_x - new_size;
+            else if (s.active_handle == 8 || s.active_handle == 9) new_x = anchor_x - new_size * 0.5f;
+
+            if (s.active_handle == 2 || s.active_handle == 3 || s.active_handle == 8) new_y = anchor_y - new_size;
+            else if (s.active_handle == 6 || s.active_handle == 7) new_y = anchor_y - new_size * 0.5f;
+
+            if (new_x < 0.0f) { new_size += new_x; new_x = 0.0f; }
+            if (new_y < 0.0f) { new_size += new_y; new_y = 0.0f; }
+            if (new_x + new_size > img_w) new_size = img_w - new_x;
+            if (new_y + new_size > img_h) new_size = img_h - new_y;
+            if (new_size < min_side_px && max_side_px >= min_side_px) new_size = min_side_px;
+
+            s.x = new_x;
+            s.y = new_y;
+            s.size = new_size;
+        }
+    }
+
+    if (igIsItemDeactivated()) {
+        s.active_handle = 0;
+    }
+
+    int cur_h = (s.active_handle != 0) ? s.active_handle : hover_handle;
+    switch (cur_h) {
+        case 1: igSetMouseCursor(ImGuiMouseCursor_ResizeAll); break;
+        case 2: case 4: igSetMouseCursor(ImGuiMouseCursor_ResizeNWSE); break;
+        case 3: case 5: igSetMouseCursor(ImGuiMouseCursor_ResizeNESW); break;
+        case 6: case 7: igSetMouseCursor(ImGuiMouseCursor_ResizeEW); break;
+        case 8: case 9: igSetMouseCursor(ImGuiMouseCursor_ResizeNS); break;
+        default: break;
+    }
+
+    box_min = (ImVec2){ img_min.x + s.x, img_min.y + s.y };
+    box_max = (ImVec2){ box_min.x + s.size, box_min.y + s.size };
+
+    const ImU32 dim = IM_COL32(0, 0, 0, 145);
+    ImDrawList_AddRectFilled(dl, img_min, (ImVec2){ img_max.x, box_min.y }, dim);
+    ImDrawList_AddRectFilled(dl, (ImVec2){ img_min.x, box_max.y }, img_max, dim);
+    ImDrawList_AddRectFilled(dl, (ImVec2){ img_min.x, box_min.y }, (ImVec2){ box_min.x, box_max.y }, dim);
+    ImDrawList_AddRectFilled(dl, (ImVec2){ box_max.x, box_min.y }, (ImVec2){ img_max.x, box_max.y }, dim);
+
+    ImDrawList_AddRect(dl, box_min, box_max, TO_IMGUI_COLOR(1.0f, 1.0f, 1.0f, 0.90f));
+
+    float t1 = s.size / 3.0f;
+    float t2 = (s.size * 2.0f) / 3.0f;
+    ImU32 grid_col = TO_IMGUI_COLOR(1.0f, 1.0f, 1.0f, 0.27f);
+    ImDrawList_AddLine(dl, (ImVec2){ box_min.x + t1, box_min.y }, (ImVec2){ box_min.x + t1, box_max.y }, grid_col);
+    ImDrawList_AddLine(dl, (ImVec2){ box_min.x + t2, box_min.y }, (ImVec2){ box_min.x + t2, box_max.y }, grid_col);
+    ImDrawList_AddLine(dl, (ImVec2){ box_min.x, box_min.y + t1 }, (ImVec2){ box_max.x, box_min.y + t1 }, grid_col);
+    ImDrawList_AddLine(dl, (ImVec2){ box_min.x, box_min.y + t2 }, (ImVec2){ box_max.x, box_min.y + t2 }, grid_col);
+
+    ImVec2 mid = { (box_min.x + box_max.x) * 0.5f, (box_min.y + box_max.y) * 0.5f };
+    ImVec2 handles[8] = {
+        { box_min.x, box_min.y }, { mid.x,     box_min.y },
+        { box_max.x, box_min.y }, { box_max.x, mid.y     },
+        { box_max.x, box_max.y }, { mid.x,     box_max.y },
+        { box_min.x, box_max.y }, { box_min.x, mid.y     },
+    };
+    const float hs = 4.0f;
+    for (int i = 0; i < 8; i++) {
+        ImDrawList_AddRectFilled(dl,
+            (ImVec2){ handles[i].x - hs, handles[i].y - hs },
+            (ImVec2){ handles[i].x + hs, handles[i].y + hs },
+            IM_COL32_WHITE);
+    }
+
+    igSetCursorScreenPos((ImVec2){ img_min.x, img_max.y + 8.0f });
+    char crop_btn[128];
+    snprintf(crop_btn, sizeof(crop_btn), "Обрезать##crop_btn_%s", id_label ? id_label : "ava");
+    bool cropped = false;
+
+    if (igButton(crop_btn)) {
+        float u0 = s.x / img_w;
+        float v0 = s.y / img_h;
+        float u1 = (s.x + s.size) / img_w;
+        float v1 = (s.y + s.size) / img_h;
+
+        UINT crop_x = (UINT)(u0 * tex_w);
+        UINT crop_y = (UINT)(v0 * tex_h);
+        UINT crop_w = (UINT)((u1 - u0) * tex_w);
+        UINT crop_h = (UINT)((v1 - v0) * tex_h);
+        if (crop_w == 0) crop_w = 1;
+        if (crop_h == 0) crop_h = 1;
+        if (crop_x + crop_w > src_desc.Width) crop_w = src_desc.Width - crop_x;
+        if (crop_y + crop_h > src_desc.Height) crop_h = src_desc.Height - crop_y;
+
+        DXGI_FORMAT stage_fmt = src_desc.Format;
+        if (stage_fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS) stage_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (stage_fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS) stage_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        D3D11_TEXTURE2D_DESC stage_desc = {0};
+        stage_desc.Width = crop_w;
+        stage_desc.Height = crop_h;
+        stage_desc.MipLevels = 1;
+        stage_desc.ArraySize = 1;
+        stage_desc.Format = stage_fmt;
+        stage_desc.SampleDesc.Count = 1;
+        stage_desc.Usage = D3D11_USAGE_STAGING;
+        stage_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        ID3D11Texture2D* stage_tex = NULL;
+        if (SUCCEEDED(ID3D11Device_CreateTexture2D(device, &stage_desc, NULL, &stage_tex))) {
+            D3D11_BOX box = { crop_x, crop_y, 0, crop_x + crop_w, crop_y + crop_h, 1 };
+            ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource*)stage_tex, 0, 0, 0, 0, (ID3D11Resource*)src_tex, 0, &box);
+
+            D3D11_MAPPED_SUBRESOURCE mapped = {0};
+            if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource*)stage_tex, 0, D3D11_MAP_READ, 0, &mapped))) {
+                uint8_t* out_rgba = (uint8_t*)malloc((size_t)out_size * (size_t)out_size * 4);
+                if (out_rgba) {
+                    const bool is_bgra =
+                        (stage_fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                         stage_fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+
+                    for (int oy = 0; oy < out_size; oy++) {
+                        float sy = ((float)oy + 0.5f) / (float)out_size * (float)crop_h - 0.5f;
+                        int y0 = (int)sy;
+                        if (y0 < 0) y0 = 0;
+                        if (y0 >= (int)crop_h) y0 = (int)crop_h - 1;
+                        const uint8_t* row = (const uint8_t*)mapped.pData + (size_t)y0 * mapped.RowPitch;
+
+                        for (int ox = 0; ox < out_size; ox++) {
+                            float sx = ((float)ox + 0.5f) / (float)out_size * (float)crop_w - 0.5f;
+                            int x0 = (int)sx;
+                            if (x0 < 0) x0 = 0;
+                            if (x0 >= (int)crop_w) x0 = (int)crop_w - 1;
+
+                            const uint8_t* px = row + (size_t)x0 * 4;
+                            uint8_t* dst = out_rgba + ((size_t)oy * out_size + ox) * 4;
+                            if (is_bgra) {
+                                dst[0] = px[2]; dst[1] = px[1]; dst[2] = px[0]; dst[3] = px[3];
+                            } else {
+                                dst[0] = px[0]; dst[1] = px[1]; dst[2] = px[2]; dst[3] = px[3];
+                            }
+                        }
+                    }
+
+                    D3D11_TEXTURE2D_DESC out_desc = {0};
+                    out_desc.Width = (UINT)out_size;
+                    out_desc.Height = (UINT)out_size;
+                    out_desc.MipLevels = 1;
+                    out_desc.ArraySize = 1;
+                    out_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    out_desc.SampleDesc.Count = 1;
+                    out_desc.Usage = D3D11_USAGE_IMMUTABLE;
+                    out_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+                    D3D11_SUBRESOURCE_DATA init_data = {0};
+                    init_data.pSysMem = out_rgba;
+                    init_data.SysMemPitch = (UINT)(out_size * 4);
+
+                    ID3D11Texture2D* out_tex = NULL;
+                    if (SUCCEEDED(ID3D11Device_CreateTexture2D(device, &out_desc, &init_data, &out_tex))) {
+                        D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {0};
+                        srv_desc.Format = out_desc.Format;
+                        srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                        srv_desc.Texture2D.MipLevels = 1;
+
+                        ID3D11ShaderResourceView* new_srv = NULL;
+                        if (SUCCEEDED(ID3D11Device_CreateShaderResourceView(device, (ID3D11Resource*)out_tex, &srv_desc, &new_srv))) {
+                            if (*ava_out) {
+                                ID3D11ShaderResourceView_Release(*ava_out);
+                            }
+                            *ava_out = new_srv;
+                            cropped = true;
+                        }
+                        ID3D11Texture2D_Release(out_tex);
+                    }
+                    free(out_rgba);
+                }
+                ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource*)stage_tex, 0);
+            }
+            ID3D11Texture2D_Release(stage_tex);
+        }
+    }
+
+    ID3D11Texture2D_Release(src_tex);
+    return cropped;
+}
+
+static void zc_avatar_pick_file(ID3D11ShaderResourceView** owned_avatar_srv,
+                               ID3D11ShaderResourceView** cropped_srv,
+                               bool* avatar_ok,
+                               bool* is_cropped_view)
+{
+    OPENFILENAMEW ofn = {0};
+    wchar_t file_name[260] = {0};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFile = file_name;
+    ofn.nMaxFile = (DWORD)(sizeof(file_name) / sizeof(file_name[0]));
+    ofn.lpstrFilter = L"Images\0*.jpg;*.jpeg;*.png;*.bmp\0";
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+
+    if (GetOpenFileNameW(&ofn)) {
+        ID3D11ShaderResourceView* new_avatar = NULL;
+        int width = 0, height = 0;
+        if (V_liff(file_name, &new_avatar, &width, &height)) {
+            if (*owned_avatar_srv) ID3D11ShaderResourceView_Release(*owned_avatar_srv);
+            if (*cropped_srv) { ID3D11ShaderResourceView_Release(*cropped_srv); *cropped_srv = NULL; }
+            *owned_avatar_srv = new_avatar;
+            g_register_avatar_srv = new_avatar;
+            *avatar_ok = true;
+            *is_cropped_view = false;
+        } else {
+            *avatar_ok = false;
+            *is_cropped_view = false;
+        }
+    }
+}
+
+static void zc_avarez(float x, float y, ID3D11ShaderResourceView* avatar_srv) {
+    (void)y;
+    static ID3D11ShaderResourceView* owned_avatar_srv = NULL;
+    static ID3D11ShaderResourceView* cropped_srv = NULL;
+    static bool avatar_ok = false;
+    static bool is_cropped_view = false;
+
+    if (!owned_avatar_srv && avatar_srv) {
+        owned_avatar_srv = avatar_srv;
+        ID3D11ShaderResourceView_AddRef(owned_avatar_srv);
+        avatar_ok = true;
+        is_cropped_view = false;
+    }
+
+    if (!avatar_ok || !owned_avatar_srv) {
+        if (igButton("Выбрать аватарку")) {
+            zc_avatar_pick_file(&owned_avatar_srv, &cropped_srv, &avatar_ok, &is_cropped_view);
+        }
+        return;
+    }
+
+    if (is_cropped_view && cropped_srv) {
+        float preview_size = x * 0.12f;
+        igImage(IT(cropped_srv), (ImVec2){ preview_size, preview_size });
+        igSpacing();
+        if (igButton("Исправить")) {
+            is_cropped_view = false;
+            g_register_avatar_srv = owned_avatar_srv;
+        }
+        igSameLine();
+        if (igButton("выбрать другую")) {
+            zc_avatar_pick_file(&owned_avatar_srv, &cropped_srv, &avatar_ok, &is_cropped_view);
+        }
+    } else {
+        ImVec2 pos = igGetCursorScreenPos();
+        if (zc_avatar_crop_widget("reg_ava", g_pd3dDevice, g_pd3dDeviceContext,
+                                   owned_avatar_srv, &cropped_srv, pos.x, pos.y, x * 0.24f, 256)
+            && cropped_srv) {
+            g_register_avatar_srv = cropped_srv;
+            is_cropped_view = true;
+        }
+    }
+}
+		
 static void zc_register(float x, float y, ID3D11ShaderResourceView* my_srv) {
     static char name[33];
     static char key[33];
@@ -1868,34 +2280,9 @@ static void zc_register(float x, float y, ID3D11ShaderResourceView* my_srv) {
         igSetWindowFontScale(1.0f);
         igSpacing();
 
-        if (avatar_ok && avatar_srv) igImage(IT(avatar_srv), ImVec2(x * 0.12f, x * 0.12f));
-        igSameLine();
-
-        if (igButton("Выбрать аватарку")) {
-            OPENFILENAMEW ofn = {0};
-            wchar_t file_name[260] = {0};
-            ofn.lStructSize = sizeof(ofn);
-            ofn.hwndOwner = NULL;
-            ofn.lpstrFile = file_name;
-            ofn.nMaxFile = (DWORD)(sizeof(file_name) / sizeof(file_name[0]));
-            ofn.lpstrFilter = L"Images\0*.jpg;*.jpeg;*.png;*.bmp\0";
-            ofn.nFilterIndex = 1;
-            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
-
-            if (GetOpenFileNameW(&ofn)) {
-                ID3D11ShaderResourceView* new_avatar = NULL;
-                int width = 0, height = 0;
-                if (V_liff(file_name, &new_avatar, &width, &height)) {
-                    if (avatar_srv) ID3D11ShaderResourceView_Release(avatar_srv);
-                    avatar_srv = new_avatar;
-                    g_register_avatar_srv = new_avatar;
-                    avatar_ok = true;
-                } else {
-                    avatar_ok = false;
-                }
-            }
-        }
-
+		zc_avarez(x, y, avatar_srv);
+		igSpacing();
+		igSpacing();
         igPushItemWidth(x * 0.271f);
         igText("Ваше имя:");
         igInputText("##rl", name, IM_ARRAYSIZE(name), ImGuiInputTextFlags_None);
@@ -1926,7 +2313,10 @@ static void zc_register(float x, float y, ID3D11ShaderResourceView* my_srv) {
                 (void)bd_save_me(&gm);
             }
         }
-        igPopStyleColor();
+
+		if (igIsItemHovered(0)) igSetMouseCursor(ImGuiMouseCursor_Hand);
+
+		igPopStyleColor();
         igPopStyleColor();
         igPopStyleColor();
         igPopItemWidth();
@@ -2109,7 +2499,7 @@ int main(int argc, char** argv) {
 		gm.reg = true;
 	}
 
-	gm.reg = false;
+	gm.reg = true;
 
     chat chat_schas = {0};
     user* usrs = NULL;
